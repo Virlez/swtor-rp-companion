@@ -39,6 +39,7 @@ Les modifications du carnet sont aussi enregistrées au changement de cible, au 
 - Carnets et fiches privées par personnage observateur ; stockage local uniquement, export/import JSON sans écrasement.
 - Lieux et menus : création par la modération, modification par la modération ou les responsables désignés.
 - Connexion de l’application avec un code Discord privé à usage unique (5 minutes) ; session de 24 heures.
+- Réglage visuel de la zone OCR : cadre transparent, déplacement à la souris, huit poignées, validation/annulation et mémorisation locale.
 - Sous Windows : raccourcis globaux, capture d’une petite zone configurée et OCR Windows natif, confirmation du nom avant recherche exacte.
 - Interface compacte, fenêtre au-dessus du jeu et raccourci afficher/masquer. Pas d’injection dans le processus SWTOR.
 
@@ -47,14 +48,14 @@ Les modifications du carnet sont aussi enregistrées au changement de cible, au 
 Windows 10/11 avec une langue OCR installée est requis. Voir [le protocole OCR](docs/OCR.md).
 
 1. Jouer en **fenêtré sans bordure**.
-2. Cibler un personnage et repérer le rectangle contenant uniquement son nom dans le cadre de cible.
-3. Paramètres → entrer `gauche, haut, droite, bas` en pixels physiques de l’écran.
+2. Cibler un personnage, puis ouvrir **Paramètres → Configurer la zone à la souris**.
+3. Déplacer le cadre transparent sur le nom de la cible, ajuster ses bords ou ses coins, puis **Valider**. **Annuler** conserve le réglage précédent ; **Recentrer** permet de retrouver le cadre.
 4. Utiliser **Ctrl+Alt+F**, confirmer/corriger le nom reconnu, puis consulter la fiche.
 5. **Ctrl+Alt+O** affiche ou masque la fenêtre.
 
 L’OCR reste local, sans image envoyée au serveur. Il utilise le moteur de Windows ; aucun modèle supplémentaire n’est téléchargé. La capture est ponctuelle et ne lit ni mémoire du jeu ni paquets réseau. Le nom doit correspondre exactement après normalisation Unicode et de casse, sur le serveur du personnage actif. Les accents ne sont pas supprimés.
 
-**Limites :** pas de reconnaissance des noms flottants, pas de reconnaissance automatique des lieux, pas de positionnement automatique sur le bon rectangle, pas de garantie en plein écran exclusif. La fenêtre n’est pas transparente aux clics : utiliser le raccourci pour la masquer. La capture/OCR et les raccourcis doivent encore être validés sous Windows avec SWTOR. Aucun chiffre d’impact FPS/RAM n’est promis.
+**Limites :** une seule zone OCR active (nom de cible), pas de reconnaissance des noms flottants, pas de reconnaissance automatique des lieux, pas de garantie en plein écran exclusif. La fenêtre n’est pas transparente aux clics : utiliser le raccourci pour la masquer. Le cadre de réglage disparaît après validation/annulation. La capture/OCR, les raccourcis et le réglage sur écrans de DPI différents doivent encore être validés sous Windows avec SWTOR. Aucun chiffre d’impact FPS/RAM n’est promis.
 
 ## Service communautaire et Discord
 

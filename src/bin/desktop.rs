@@ -3,6 +3,7 @@ fn main() -> eframe::Result<()> {
     let demo = std::env::args().any(|a| a == "--demo");
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
+            .with_transparent(true)
             .with_inner_size([1080., 760.])
             .with_min_inner_size([650., 520.])
             .with_window_level(eframe::egui::WindowLevel::AlwaysOnTop),

@@ -7,6 +7,7 @@
 - `discord.rs` : vérification des signatures et commandes/formulaires Discord.
 - `desktop.rs` : interface native `egui/eframe`, appels réseau hors thread graphique. Le mode démo utilise les mêmes règles métier directement sur une base locale.
 - `ocr.rs` : capture GDI en mémoire, OCR WinRT et raccourcis globaux Windows. Libération des handles par RAII. Pas de capture persistante.
+- `calibration.rs` : cadre transparent de réglage, déplacement/redimensionnement natifs et conversion en pixels physiques. La saisie de coordonnées est un recours avancé. Le brouillon n’est enregistré qu’après validation.
 
 L’observateur d’un carnet est identifié par service + compte Discord + identifiant de personnage actif. La cible est identifiée par serveur + nom normalisés. Cela permet une fiche privée sans inscription de la cible et sa coexistence avec une fiche publique créée ultérieurement.
 

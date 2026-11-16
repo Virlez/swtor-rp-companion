@@ -14,6 +14,8 @@
 
 ## Mesures Windows / SWTOR
 
+Avant les mesures, vérifier le réglage visuel : ouvrir le cadre, le déplacer par son centre, essayer les huit poignées, valider, relancer et retrouver le même rectangle. Déplacer à nouveau, annuler et vérifier que les coordonnées précédentes sont conservées. Tester Entrée, Échap, la fermeture du panneau, le recentrage et un ancien écran débranché. Répéter à 100 %, 125 %, 150 % et sur un écran secondaire, puis comparer la zone visible avec les pixels reconnus.
+
 Utiliser une même scène et les mêmes réglages graphiques pour comparer : SWTOR seul, application au repos, fenêtre masquée, lecture OCR répétée. Relever FPS moyen et minima, RSS du processus, CPU au repos, délai OCR à froid puis à chaud. Faire plusieurs essais sur une configuration modeste et une configuration confortable.
 
 Le but est de décider sur mesures si l’approche reste acceptable pour la communauté ; aucune limite de RAM ou de perte de FPS n’a encore été contractualisée. La compilation réussie et les tests métier ne valident pas le comportement du jeu ou de Windows.

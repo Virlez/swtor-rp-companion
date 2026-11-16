@@ -149,6 +149,7 @@ pub struct App {
     code: String,
     service_url: String,
     rect_text: String,
+    calibration: Option<crate::calibration::Calibration>,
     editor: Option<Editor>,
     ocr_name: Option<String>,
     always_on_top: bool,
@@ -231,6 +232,7 @@ impl App {
             settings: false,
             code: String::new(),
             rect_text,
+            calibration: None,
             editor: None,
             ocr_name: None,
             always_on_top: true,
@@ -437,7 +439,7 @@ impl App {
             .collect()
     }
     fn scan(&mut self, ctx: &egui::Context) {
-        if self.busy || !self.save_note() {
+        if self.calibration.is_some() || self.busy || !self.save_note() {
             return;
         }
         let Some(rect) = self.config.rect else {
@@ -722,17 +724,79 @@ impl App {
         }
         let mut open = true;
         egui::Window::new("Paramètres").open(&mut open).default_width(520.).show(ctx,|ui|{
-            ui.label("Service communautaire (HTTPS hors localhost)");ui.text_edit_singleline(&mut self.service_url);
-            ui.label("Code privé reçu avec /lier sur Discord");ui.add(egui::TextEdit::singleline(&mut self.code).password(true));
-            if ui.add_enabled(!self.busy&&!self.code.trim().is_empty(),egui::Button::new("Lier Discord")).clicked(){let c=Client{url:self.service_url.trim().into(),token:String::new(),demo:None};let code=self.code.trim().to_owned();let url=c.url.clone();self.work(ctx,Job::Login(url),move||c.call("POST","/auth/redeem",json!({"code":code})));}
-            ui.separator();ui.strong("OCR Windows · uniquement à la demande");ui.label("Rectangle du NOM dans le cadre de cible : gauche, haut, droite, bas. Coordonnées écran physiques, compatibles multi-écran.");ui.text_edit_singleline(&mut self.rect_text);
-            if ui.button("Enregistrer la zone OCR").clicked(){let parsed=self.rect_text.split(',').map(|v|v.trim().parse::<i32>()).collect::<std::result::Result<Vec<_>,_>>();match parsed.ok().and_then(|v|<[i32;4]>::try_from(v).ok()).filter(|r|r[2]>r[0]&&r[3]>r[1]&&(r[2]as i64-r[0]as i64)<=2000&&(r[3]as i64-r[1]as i64)<=600){Some(rect)=>{self.config.rect=Some(rect);self.status=match self.persist(){Ok(())=>"Zone OCR enregistrée. Ctrl+Alt+F pour lire la cible.".into(),Err(e)=>e.to_string()};},None=>self.status="Rectangle invalide ; sélectionne une zone de 2000 × 600 maximum.".into()}}
-            ui.weak("Fenêtré sans bordure recommandé. Reconfigurer après changement de résolution ou de taille d’interface.");
-            ui.separator();ui.small(format!("Données locales : {}",self.dir.display()));
+            ui.label("Service communautaire (HTTPS hors localhost)");
+            ui.text_edit_singleline(&mut self.service_url);
+            ui.label("Code privé reçu avec /lier sur Discord");
+            ui.add(egui::TextEdit::singleline(&mut self.code).password(true));
+            if ui.add_enabled(!self.busy&&!self.code.trim().is_empty(),egui::Button::new("Lier Discord")).clicked(){
+                let c=Client{url:self.service_url.trim().into(),token:String::new(),demo:None};
+                let code=self.code.trim().to_owned();let url=c.url.clone();
+                self.work(ctx,Job::Login(url),move||c.call("POST","/auth/redeem",json!({"code":code})));
+            }
+            ui.separator();
+            ui.strong("Zone OCR · nom de la cible");
+            ui.label("Place un cadre directement sur le nom en jeu, puis ajuste-le à la souris.");
+            let label=if self.config.rect.is_some(){"Déplacer / redimensionner la zone"}else{"Configurer la zone à la souris"};
+            if ui.add_enabled(!self.busy,egui::Button::new(label)).clicked() && self.save_note(){
+                self.settings=false;
+                self.calibration=Some(crate::calibration::Calibration::begin(ctx,self.config.rect));
+            }
+            if let Some(rect)=self.config.rect{
+                let rect=crate::calibration::PixelRect(rect);
+                ui.small(format!("Zone enregistrée : {} × {} pixels",rect.width(),rect.height()));
+            }else{ui.weak("Aucune zone configurée pour le moment.");}
+            egui::CollapsingHeader::new("Avancé : saisir les coordonnées").show(ui,|ui|{
+                ui.label("Gauche, haut, droite, bas — pixels physiques de l’écran.");
+                ui.text_edit_singleline(&mut self.rect_text);
+                if ui.button("Enregistrer les coordonnées").clicked(){
+                    let parsed=self.rect_text.split(',').map(|v|v.trim().parse::<i32>()).collect::<std::result::Result<Vec<_>,_>>();
+                    match parsed.ok().and_then(|v|<[i32;4]>::try_from(v).ok()){
+                        Some(rect)=>match crate::calibration::PixelRect(rect).validate(){
+                            Ok(())=>{let old=self.config.rect;self.config.rect=Some(rect);self.status=match self.persist(){Ok(())=>"Zone OCR enregistrée. Ctrl+Alt+F pour lire la cible.".into(),Err(e)=>{self.config.rect=old;e.to_string()}};},
+                            Err(e)=>self.status=e.to_string(),
+                        },
+                        None=>self.status="Saisis quatre coordonnées valides, séparées par des virgules.".into(),
+                    }
+                }
+            });
+            ui.weak("Fenêtré sans bordure recommandé. Réajuste le cadre après un changement d’interface.");
+            ui.separator();
+            ui.small(format!("Données locales : {}",self.dir.display()));
             ui.small("Prototype : jeton local en clair (24 h), carnet non chiffré. Aucun relevé de performance validé pour le moment.");
         });
         if !open {
             self.settings = false;
+        }
+    }
+
+    fn calibration_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut setup) = self.calibration.take() else {
+            return;
+        };
+        match setup.show(ctx) {
+            crate::calibration::Action::Continue => self.calibration = Some(setup),
+            crate::calibration::Action::Cancel => {
+                setup.restore(ctx);
+                self.settings = true;
+                self.status = "Réglage annulé. La zone précédente est conservée.".into();
+            }
+            crate::calibration::Action::Save(rect) => {
+                let previous = self.config.rect;
+                self.config.rect = Some(rect.0);
+                match self.persist() {
+                    Ok(()) => {
+                        self.rect_text = rect.0.map(|v| v.to_string()).join(", ");
+                        setup.restore(ctx);
+                        self.settings = true;
+                        self.status = "Zone OCR enregistrée. Ctrl+Alt+F pour lire la cible.".into();
+                    }
+                    Err(e) => {
+                        self.config.rect = previous;
+                        setup.error = format!("Impossible d’enregistrer : {e}");
+                        self.calibration = Some(setup);
+                    }
+                }
+            }
         }
     }
 }
@@ -742,8 +806,8 @@ impl eframe::App for App {
         self.poll(ctx);
         for event in self.hotkeys.poll() {
             match event {
-                1 => self.scan(ctx),
-                2 => {
+                1 if self.calibration.is_none() => self.scan(ctx),
+                2 if self.calibration.is_none() => {
                     self.hidden = !self.hidden;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(!self.hidden));
                 }
@@ -754,6 +818,10 @@ impl eframe::App for App {
                 }
                 _ => {}
             }
+        }
+        if self.calibration.is_some() {
+            self.calibration_ui(ctx);
+            return;
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.save_note() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -875,5 +943,8 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_note();
         let _ = self.persist();
+    }
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0., 0., 0., 0.]
     }
 }
