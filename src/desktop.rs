@@ -1,0 +1,879 @@
+use crate::{model::*, notebook::Notebook, store::Store};
+use anyhow::{ensure, Context, Result};
+use eframe::egui::{self, Color32, RichText};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, Sender},
+    time::Duration,
+};
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Config {
+    url: String,
+    token: String,
+    active: String,
+    user: Identity,
+    characters: Vec<Character>,
+    rect: Option<[i32; 4]>,
+}
+#[derive(Clone)]
+struct Client {
+    url: String,
+    token: String,
+    demo: Option<Store>,
+}
+impl Client {
+    fn call(&self, method: &str, path: &str, data: Value) -> Result<Value> {
+        if let Some(s) = &self.demo {
+            let uid = "demo";
+            let parts: Vec<_> = path.trim_matches('/').split('/').collect();
+            return match (method, parts.as_slice()) {
+                ("GET", ["me"]) => Ok(serde_json::to_value(s.user(uid)?)?),
+                ("GET", ["characters"]) => Ok(serde_json::to_value(s.characters(uid)?)?),
+                ("GET", ["places"]) => Ok(serde_json::to_value(s.places(uid)?)?),
+                ("GET", ["scenes"]) => Ok(serde_json::to_value(s.scenes(uid)?)?),
+                ("GET", ["scenes", id]) => Ok(serde_json::to_value(s.scene(uid, id)?)?),
+                ("POST", ["characters"]) => {
+                    Ok(json!({"id":s.save_character(uid,&serde_json::from_value(data)?,None)?}))
+                }
+                ("PUT", ["characters", id]) => {
+                    Ok(json!({"id":s.save_character(uid,&serde_json::from_value(data)?,Some(id))?}))
+                }
+                ("POST", ["places"]) => {
+                    Ok(json!({"id":s.save_place(uid,&serde_json::from_value(data)?,None)?}))
+                }
+                ("PUT", ["places", id]) => {
+                    Ok(json!({"id":s.save_place(uid,&serde_json::from_value(data)?,Some(id))?}))
+                }
+                ("POST", ["scenes"]) => {
+                    Ok(json!({"id":s.create_scene(uid,&serde_json::from_value(data)?)?}))
+                }
+                ("POST", ["scenes", id, "join"]) => {
+                    s.join(uid, id, data["character_id"].as_str().unwrap_or_default())?;
+                    Ok(Value::Null)
+                }
+                ("POST", ["scenes", id, "invite"]) => {
+                    s.invite(uid, id, data["user_id"].as_str().unwrap_or_default())?;
+                    Ok(Value::Null)
+                }
+                ("POST", ["presence", "leave"]) => {
+                    s.leave(uid, data["character_id"].as_str().unwrap_or_default())?;
+                    Ok(Value::Null)
+                }
+                _ => anyhow::bail!("Action indisponible en démo"),
+            };
+        }
+        let url = reqwest::Url::parse(&self.url).context("Adresse du service invalide")?;
+        ensure!(
+            url.scheme() == "https"
+                || (url.scheme() == "http"
+                    && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))),
+            "HTTPS requis pour un service distant"
+        );
+        ensure!(
+            url.username().is_empty() && url.password().is_none(),
+            "Adresse invalide"
+        );
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let mut request = client
+            .request(
+                method.parse()?,
+                format!("{}{}", self.url.trim_end_matches('/'), path),
+            )
+            .bearer_auth(&self.token);
+        if !data.is_null() {
+            request = request.json(&data);
+        }
+        let response = request
+            .send()
+            .context("Service inaccessible ; le carnet local reste disponible")?;
+        let status = response.status();
+        let body = response.text()?;
+        if !status.is_success() {
+            let v: Value = serde_json::from_str(&body).unwrap_or_default();
+            anyhow::bail!(
+                "{}",
+                v["error"]
+                    .as_str()
+                    .unwrap_or("Action refusée par le service")
+            );
+        }
+        Ok(if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&body)?
+        })
+    }
+}
+
+enum Job {
+    Refresh,
+    Mutation,
+    Scene,
+    Login(String),
+    Ocr,
+}
+#[derive(Clone)]
+enum Editor {
+    Character(Character),
+    Private(PrivateEntry),
+    Place(Place),
+    Scene(Scene),
+    Invite(String, String),
+}
+
+pub struct App {
+    dir: PathBuf,
+    config: Config,
+    client: Client,
+    book: Notebook,
+    scenes: Vec<Scene>,
+    places: Vec<Place>,
+    scene: Option<Scene>,
+    target: Option<Character>,
+    note: PrivateEntry,
+    tab: u8,
+    section: u8,
+    query: String,
+    status: String,
+    busy: bool,
+    dirty: bool,
+    tx: Sender<(Job, std::result::Result<Value, String>)>,
+    rx: Receiver<(Job, std::result::Result<Value, String>)>,
+    settings: bool,
+    code: String,
+    service_url: String,
+    rect_text: String,
+    editor: Option<Editor>,
+    ocr_name: Option<String>,
+    always_on_top: bool,
+    compact: bool,
+    hidden: bool,
+    hotkeys: crate::ocr::Hotkeys,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, demo: bool) -> Result<Self> {
+        let dirs = directories::ProjectDirs::from("fr", "NexusRP", "NexusRP")
+            .context("Dossier utilisateur introuvable")?;
+        let dir = dirs
+            .data_local_dir()
+            .join(if demo { "demo" } else { "community" });
+        std::fs::create_dir_all(&dir)?;
+        let mut config: Config = std::fs::read(dir.join("settings.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        if config.url.is_empty() {
+            config.url = "http://127.0.0.1:8765".into();
+        }
+        let store = if demo {
+            let s = Store::new(dir.join("demo.sqlite"))?;
+            s.demo()?;
+            Some(s)
+        } else {
+            None
+        };
+        let client = Client {
+            url: config.url.clone(),
+            token: config.token.clone(),
+            demo: store,
+        };
+        let book = Notebook::new(dir.join("private.sqlite"))?;
+        let (tx, rx) = mpsc::channel();
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = Color32::from_rgb(15, 23, 33);
+        visuals.window_fill = Color32::from_rgb(23, 34, 47);
+        visuals.selection.bg_fill = Color32::from_rgb(58, 78, 98);
+        visuals.override_text_color = Some(Color32::from_rgb(226, 233, 241));
+        cc.egui_ctx.set_visuals(visuals);
+        let mut style = (*cc.egui_ctx.style()).clone();
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(15.));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, egui::FontId::proportional(14.));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, egui::FontId::proportional(12.));
+        style.spacing.item_spacing = egui::vec2(10., 10.);
+        style.spacing.button_padding = egui::vec2(12., 7.);
+        cc.egui_ctx.set_style(style);
+        let rect_text = config
+            .rect
+            .map(|r| r.map(|v| v.to_string()).join(", "))
+            .unwrap_or_default();
+        let mut this = Self {
+            service_url: config.url.clone(),
+            dir,
+            config,
+            client,
+            book,
+            scenes: vec![],
+            places: vec![],
+            scene: None,
+            target: None,
+            note: PrivateEntry::default(),
+            tab: 0,
+            section: 0,
+            query: String::new(),
+            status: "Lie ton compte avec /lier sur Discord, puis ouvre les paramètres.".into(),
+            busy: false,
+            dirty: false,
+            tx,
+            rx,
+            settings: false,
+            code: String::new(),
+            rect_text,
+            editor: None,
+            ocr_name: None,
+            always_on_top: true,
+            compact: false,
+            hidden: false,
+            hotkeys: crate::ocr::Hotkeys::new(&cc.egui_ctx),
+        };
+        if demo || !this.client.token.is_empty() {
+            this.refresh(&cc.egui_ctx);
+        }
+        Ok(this)
+    }
+    fn persist(&self) -> Result<()> {
+        std::fs::write(
+            self.dir.join("settings.json"),
+            serde_json::to_vec_pretty(&self.config)?,
+        )?;
+        Ok(())
+    }
+    fn save_note(&mut self) -> bool {
+        if !self.dirty {
+            return true;
+        }
+        if self.config.active.is_empty() {
+            self.status = "Choisis ton personnage actif avant de remplir le carnet.".into();
+            return false;
+        }
+        match self.book.save(&self.note) {
+            Ok(()) => {
+                self.dirty = false;
+                self.status = "Carnet enregistré sur ce PC. Aucune donnée privée transmise.".into();
+                true
+            }
+            Err(e) => {
+                self.status = e.to_string();
+                false
+            }
+        }
+    }
+    fn work(
+        &mut self,
+        ctx: &egui::Context,
+        job: Job,
+        f: impl FnOnce() -> Result<Value> + Send + 'static,
+    ) {
+        if self.busy {
+            self.status = "Une opération est déjà en cours…".into();
+            return;
+        }
+        self.busy = true;
+        self.status = "Opération en cours…".into();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = f().map_err(|e| e.to_string());
+            if matches!(job, Job::Ocr) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            }
+            let _ = tx.send((job, result));
+            ctx.request_repaint();
+        });
+    }
+    fn refresh(&mut self, ctx: &egui::Context) {
+        if !self.save_note() {
+            return;
+        }
+        let c = self.client.clone();
+        self.work(ctx,Job::Refresh,move||Ok(json!({"user":c.call("GET","/me",Value::Null)?,"characters":c.call("GET","/characters",Value::Null)?,"scenes":c.call("GET","/scenes",Value::Null)?,"places":c.call("GET","/places",Value::Null)?})))
+    }
+    fn mutate(&mut self, ctx: &egui::Context, method: &str, path: String, data: Value) {
+        let c = self.client.clone();
+        let method = method.to_owned();
+        self.work(ctx, Job::Mutation, move || c.call(&method, &path, data));
+    }
+    fn poll(&mut self, ctx: &egui::Context) {
+        while let Ok((job, result)) = self.rx.try_recv() {
+            self.busy = false;
+            if matches!(job, Job::Ocr) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                self.hidden = false;
+            }
+            let result = result.and_then(|v| self.received(ctx, job, v).map_err(|e| e.to_string()));
+            if let Err(e) = result {
+                self.status = e;
+            }
+        }
+    }
+    fn received(&mut self, ctx: &egui::Context, job: Job, v: Value) -> Result<()> {
+        match job {
+            Job::Refresh => {
+                self.config.user = serde_json::from_value(v["user"].clone())?;
+                self.config.characters = serde_json::from_value(v["characters"].clone())?;
+                self.scenes = serde_json::from_value(v["scenes"].clone())?;
+                self.places = serde_json::from_value(v["places"].clone())?;
+                if !self
+                    .config
+                    .characters
+                    .iter()
+                    .any(|c| c.id == self.config.active && c.owner == self.config.user.id)
+                {
+                    if !self.save_note() {
+                        return Ok(());
+                    }
+                    self.config.active = self
+                        .config
+                        .characters
+                        .iter()
+                        .find(|c| c.owner == self.config.user.id)
+                        .map(|c| c.id.clone())
+                        .unwrap_or_default();
+                    self.load_note()?;
+                }
+                if let Some(target) = &self.target {
+                    self.target = Some(refreshed_target(&self.config.characters, target));
+                }
+                self.persist()?;
+                self.status = format!(
+                    "{} · {} fiches · données actualisées",
+                    self.config.user.name,
+                    self.config.characters.len()
+                );
+            }
+            Job::Mutation => {
+                self.editor = None;
+                self.refresh(ctx);
+            }
+            Job::Scene => {
+                self.scene = Some(serde_json::from_value(v)?);
+                self.status = "Scène actualisée.".into();
+            }
+            Job::Login(url) => {
+                if !self.save_note() {
+                    return Ok(());
+                }
+                self.client = Client {
+                    url: url.clone(),
+                    token: v["token"].as_str().context("Session manquante")?.into(),
+                    demo: None,
+                };
+                self.config = Config {
+                    url,
+                    token: self.client.token.clone(),
+                    rect: self.config.rect,
+                    ..Default::default()
+                };
+                self.target = None;
+                self.note = PrivateEntry::default();
+                self.scenes.clear();
+                self.places.clear();
+                self.scene = None;
+                self.code.clear();
+                self.settings = false;
+                self.persist()?;
+                self.refresh(ctx);
+            }
+            Job::Ocr => {
+                self.ocr_name = Some(
+                    v.as_array()
+                        .and_then(|a| a.first())
+                        .and_then(Value::as_str)
+                        .context("Aucun texte reconnu ; vérifie la zone OCR")?
+                        .into(),
+                );
+                self.status = "Confirme le nom reconnu avant d’ouvrir la fiche.".into();
+            }
+        }
+        Ok(())
+    }
+    fn observer(&self) -> String {
+        format!(
+            "{}|{}|{}",
+            if self.client.demo.is_some() {
+                "demo"
+            } else {
+                &self.client.url
+            },
+            self.config.user.id,
+            self.config.active
+        )
+    }
+    fn load_note(&mut self) -> Result<()> {
+        if let Some(c) = &self.target {
+            self.note = self.book.get(&self.observer(), &c.server, &c.name)?;
+        } else {
+            self.note = PrivateEntry::default();
+        }
+        self.dirty = false;
+        Ok(())
+    }
+    fn select(&mut self, c: Character) {
+        if self.save_note() {
+            self.target = Some(c);
+            if let Err(e) = self.load_note() {
+                self.status = e.to_string();
+            }
+        }
+    }
+    fn own(&self) -> Vec<Character> {
+        self.config
+            .characters
+            .iter()
+            .filter(|c| c.owner == self.config.user.id)
+            .cloned()
+            .collect()
+    }
+    fn scan(&mut self, ctx: &egui::Context) {
+        if self.busy || !self.save_note() {
+            return;
+        }
+        let Some(rect) = self.config.rect else {
+            self.settings = true;
+            self.status = "Configure le rectangle du nom de cible.".into();
+            return;
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        self.hidden = true;
+        self.work(ctx, Job::Ocr, move || {
+            std::thread::sleep(Duration::from_millis(300));
+            Ok(serde_json::to_value(crate::ocr::recognize(rect)?)?)
+        });
+    }
+    fn profile_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.query)
+                    .hint_text("Rechercher un personnage…")
+                    .desired_width(220.),
+            );
+            if ui.button("Lire la cible").clicked() {
+                self.scan(ctx);
+            }
+            if ui.button("+ Fiche privée").clicked() {
+                if self.config.active.is_empty() {
+                    self.status = "Crée d’abord ta fiche et choisis ton personnage actif.".into();
+                } else {
+                    let server = self
+                        .own()
+                        .iter()
+                        .find(|c| c.id == self.config.active)
+                        .map(|c| c.server.clone())
+                        .unwrap_or_default();
+                    self.editor = Some(Editor::Private(PrivateEntry {
+                        observer: self.observer(),
+                        server,
+                        ..Default::default()
+                    }));
+                }
+            }
+            if ui.button("+ Ma fiche publique").clicked() {
+                self.editor = Some(Editor::Character(Character {
+                    server: "The Leviathan".into(),
+                    ..Default::default()
+                }));
+            }
+        });
+        ui.separator();
+        let available = ui.available_size();
+        ui.horizontal_top(|ui|{
+            ui.allocate_ui_with_layout(egui::vec2(if self.compact{150.}else{220.},available.y),egui::Layout::top_down(egui::Align::Min),|ui|{
+                ui.set_min_width(if self.compact{150.}else{210.});
+                egui::ScrollArea::vertical().id_salt("people").show(ui,|ui|{
+                    let mut targets=self.config.characters.clone();
+                    for e in self.book.entries(&self.observer()).unwrap_or_default(){if !targets.iter().any(|c|key(&c.name)==key(&e.name)&&key(&c.server)==key(&e.server)){targets.push(Character{name:e.name,server:e.server,..Default::default()});}}
+                    let query=key(&self.query);
+                    for c in targets.into_iter().filter(|c|key(&c.name).contains(&query)){
+                        let selected=self.target.as_ref().is_some_and(|t|key(&t.name)==key(&c.name)&&key(&t.server)==key(&c.server));
+                        if ui.selectable_label(selected,format!("{} {}",if c.id.is_empty(){"[L]"}else{"[P]"},c.name)).on_hover_text(&c.server).clicked(){self.select(c);}
+                    }
+                    ui.add_space(20.);ui.small("[P] Communautaire\n[L] Personnelle locale");
+                    if ui.button("Exporter mon carnet").clicked()&&!self.config.active.is_empty()&&self.save_note(){if let Some(path)=rfd::FileDialog::new().set_file_name("private-export.json").save_file(){self.status=match self.book.export(&path,&self.observer()){Ok(())=>"Export créé : il contient tes données privées en clair.".into(),Err(e)=>e.to_string()};}}
+                    if ui.button("Importer un carnet").clicked()&&!self.config.active.is_empty()&&self.save_note(){if let Some(path)=rfd::FileDialog::new().add_filter("Carnet JSON",&["json"]).pick_file(){self.status=match self.book.import(&path,&self.observer()){Ok(n)=>format!("{n} fiches importées ; fiches existantes conservées."),Err(e)=>e.to_string()};}}
+                });
+            });ui.separator();
+            ui.vertical(|ui|{
+                let Some(target)=self.target.clone() else{ui.heading("Un personnage, plusieurs regards.");ui.label("Sélectionne une fiche ou lis le nom de ta cible en jeu.");ui.add_space(15.);ui.label("Ton carnet reste propre à ton personnage actif. Tu peux créer une fiche privée même si une fiche publique existe.");return};
+                ui.heading(&target.name);ui.weak(&target.server);
+                ui.horizontal(|ui|{ui.selectable_value(&mut self.section,0,"RP observable");ui.selectable_value(&mut self.section,1,"Hors RP");ui.selectable_value(&mut self.section,2,"Mon carnet privé");});ui.separator();
+                egui::ScrollArea::vertical().id_salt("detail").max_height((available.y-140.).max(140.)).show(ui,|ui|{
+                    if self.section==2 && !self.config.active.is_empty() {
+                        ui.colored_label(Color32::from_rgb(237,191,120),"LOCAL · Ce que mon personnage sait ou croit savoir");
+                        ui.label("Description personnelle");
+                        self.dirty|=ui.add(egui::TextEdit::multiline(&mut self.note.description).desired_rows(5).desired_width(f32::INFINITY)).changed();
+                        ui.label("Notes de rencontre");
+                        self.dirty|=ui.add(egui::TextEdit::multiline(&mut self.note.notes).desired_rows(7).desired_width(f32::INFINITY)).changed();
+                        if ui.button(if self.dirty{"Enregistrer les modifications"}else{"Carnet enregistré"}).clicked(){if self.config.active.is_empty(){self.status="Choisis ton personnage actif.".into();}else{self.dirty=true;self.save_note();}}
+                    }else{let content=if self.section==0{&target.rp}else{&target.hrp};ui.label(if content.is_empty(){"Aucune information publique. Le carnet privé reste disponible."}else{content});}
+                });
+                if target.owner==self.config.user.id&&!target.id.is_empty()&&ui.button("Modifier ma fiche publique").clicked(){self.editor=Some(Editor::Character(target));}
+            });
+        });
+    }
+    fn scenes_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if ui.button("+ Créer une scène").clicked() {
+            self.editor = Some(Editor::Scene(Scene::default()));
+        }
+        for scene in self.scenes.clone() {
+            if ui
+                .selectable_label(
+                    self.scene.as_ref().is_some_and(|s| s.id == scene.id),
+                    format!(
+                        "{} {}{}",
+                        if scene.private {
+                            "[Privée]"
+                        } else {
+                            "[Publique]"
+                        },
+                        scene.title,
+                        if scene.locked {
+                            " · invitation requise"
+                        } else {
+                            ""
+                        }
+                    ),
+                )
+                .clicked()
+            {
+                if scene.locked {
+                    self.scene = None;
+                    self.status = "Demande une invitation à l’organisateur.".into();
+                } else {
+                    let c = self.client.clone();
+                    self.work(ctx, Job::Scene, move || {
+                        c.call("GET", &format!("/scenes/{}", scene.id), Value::Null)
+                    });
+                }
+            }
+        }
+        ui.separator();
+        if let Some(s) = self.scene.clone() {
+            ui.heading(&s.title);
+            ui.label(&s.description);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Rejoindre / renouveler · 4 h").clicked() {
+                    self.mutate(
+                        ctx,
+                        "POST",
+                        format!("/scenes/{}/join", s.id),
+                        json!({"character_id":self.config.active}),
+                    );
+                    self.scene = None;
+                }
+                if ui.button("Quitter").clicked() {
+                    self.mutate(
+                        ctx,
+                        "POST",
+                        "/presence/leave".into(),
+                        json!({"character_id":self.config.active}),
+                    );
+                    self.scene = None;
+                }
+                if s.owner == self.config.user.id && ui.button("Inviter un membre").clicked() {
+                    self.editor = Some(Editor::Invite(s.id.clone(), String::new()));
+                }
+            });
+            ui.label("Participants déclarés");
+            for c in &s.participants {
+                if ui.link(&c.name).clicked() {
+                    let public = self
+                        .config
+                        .characters
+                        .iter()
+                        .find(|p| p.id == c.id)
+                        .cloned()
+                        .unwrap_or(c.clone());
+                    self.select(public);
+                    self.tab = 0;
+                }
+            }
+            if s.participants.is_empty() {
+                ui.weak("Aucun participant déclaré.");
+            }
+            if let Some(p) = self
+                .places
+                .iter()
+                .find(|p| Some(&p.id) == s.place_id.as_ref())
+                .cloned()
+            {
+                ui.separator();
+                ui.heading(&p.name);
+                ui.label(&p.description);
+                ui.label(RichText::new("MENU / INFORMATIONS RP").strong());
+                ui.label(&p.menu);
+            }
+        }
+    }
+    fn places_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label("Annuaire communautaire · sélection manuelle du lieu");
+        if self.config.user.moderator && ui.button("+ Créer un lieu").clicked() {
+            self.editor = Some(Editor::Place(Place::default()));
+        }
+        for p in self.places.clone() {
+            egui::CollapsingHeader::new(&p.name)
+                .id_salt(&p.id)
+                .show(ui, |ui| {
+                    ui.label(&p.description);
+                    ui.separator();
+                    ui.strong("MENU / INFORMATIONS");
+                    ui.label(&p.menu);
+                    if p.can_edit && ui.button("Modifier ce lieu").clicked() {
+                        self.editor = Some(Editor::Place(p.clone()));
+                    }
+                });
+        }
+    }
+    fn editor_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut editor) = self.editor.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        egui::Window::new("Édition").open(&mut open).default_width(530.).resizable(true).show(ctx,|ui|{
+            egui::ScrollArea::vertical().max_height(530.).show(ui,|ui|{
+                match &mut editor {
+                    Editor::Character(c)=>{ui.label("Ma fiche publique · identité fixe après création");ui.add_enabled(c.id.is_empty(),egui::TextEdit::singleline(&mut c.name).hint_text("Nom exact en jeu"));ui.add_enabled(c.id.is_empty(),egui::TextEdit::singleline(&mut c.server).hint_text("Serveur"));ui.label("RP observable");ui.add(egui::TextEdit::multiline(&mut c.rp).desired_rows(5).desired_width(f32::INFINITY));ui.label("Hors RP");ui.add(egui::TextEdit::multiline(&mut c.hrp).desired_rows(5).desired_width(f32::INFINITY));},
+                    Editor::Private(e)=>{ui.label("Fiche strictement locale, propre à mon personnage actif");ui.add(egui::TextEdit::singleline(&mut e.name).hint_text("Nom exact en jeu"));ui.add(egui::TextEdit::singleline(&mut e.server).hint_text("Serveur"));ui.label("Description personnelle");ui.add(egui::TextEdit::multiline(&mut e.description).desired_rows(5));ui.label("Notes");ui.add(egui::TextEdit::multiline(&mut e.notes).desired_rows(5));},
+                    Editor::Place(p)=>{ui.add(egui::TextEdit::singleline(&mut p.name).hint_text("Nom du lieu"));ui.label("Description RP");ui.add(egui::TextEdit::multiline(&mut p.description).desired_rows(5));ui.label("Menu et informations");ui.add(egui::TextEdit::multiline(&mut p.menu).desired_rows(6));},
+                    Editor::Scene(s)=>{ui.add(egui::TextEdit::singleline(&mut s.title).hint_text("Titre de la scène"));ui.checkbox(&mut s.private,"Privée · accès sur invitation");ui.label("Description");ui.text_edit_multiline(&mut s.description);egui::ComboBox::from_id_salt("scene-place").selected_text(self.places.iter().find(|p|Some(&p.id)==s.place_id.as_ref()).map(|p|p.name.as_str()).unwrap_or("Aucun lieu")).show_ui(ui,|ui|{ui.selectable_value(&mut s.place_id,None,"Aucun lieu");for p in &self.places{ui.selectable_value(&mut s.place_id,Some(p.id.clone()),&p.name);}});},
+                    Editor::Invite(_,uid)=>{ui.label("Identifiant Discord du membre (il doit avoir déjà utilisé le bot)");ui.text_edit_singleline(uid);}
+                }
+                save=ui.add_enabled(!self.busy,egui::Button::new("Enregistrer")).clicked();
+            });
+        });
+        if save {
+            if !matches!(editor, Editor::Private(_)) {
+                self.editor = Some(editor.clone());
+            }
+            match editor {
+                Editor::Character(c) => self.mutate(
+                    ctx,
+                    if c.id.is_empty() { "POST" } else { "PUT" },
+                    if c.id.is_empty() {
+                        "/characters".into()
+                    } else {
+                        format!("/characters/{}", c.id)
+                    },
+                    json!(c),
+                ),
+                Editor::Place(p) => self.mutate(
+                    ctx,
+                    if p.id.is_empty() { "POST" } else { "PUT" },
+                    if p.id.is_empty() {
+                        "/places".into()
+                    } else {
+                        format!("/places/{}", p.id)
+                    },
+                    json!(p),
+                ),
+                Editor::Scene(s) => self.mutate(ctx, "POST", "/scenes".into(), json!(s)),
+                Editor::Invite(sid, uid) => self.mutate(
+                    ctx,
+                    "POST",
+                    format!("/scenes/{sid}/invite"),
+                    json!({"user_id":uid.trim()}),
+                ),
+                Editor::Private(e) => {
+                    if self.save_note() {
+                        let existing = self.book.get(&e.observer, &e.server, &e.name);
+                        match existing.and_then(|old| {
+                            ensure!(
+                                old.description.is_empty() && old.notes.is_empty(),
+                                "Une fiche privée existe déjà ; sélectionne-la pour la modifier"
+                            );
+                            self.book.save(&e)
+                        }) {
+                            Ok(()) => {
+                                self.select(Character {
+                                    name: e.name,
+                                    server: e.server,
+                                    ..Default::default()
+                                });
+                                self.section = 2;
+                                self.status = "Fiche privée créée localement.".into();
+                            }
+                            Err(err) => {
+                                self.status = err.to_string();
+                                self.editor = Some(Editor::Private(e));
+                            }
+                        }
+                    }
+                }
+            }
+        } else if open {
+            self.editor = Some(editor);
+        }
+    }
+    fn settings_ui(&mut self, ctx: &egui::Context) {
+        if !self.settings {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Paramètres").open(&mut open).default_width(520.).show(ctx,|ui|{
+            ui.label("Service communautaire (HTTPS hors localhost)");ui.text_edit_singleline(&mut self.service_url);
+            ui.label("Code privé reçu avec /lier sur Discord");ui.add(egui::TextEdit::singleline(&mut self.code).password(true));
+            if ui.add_enabled(!self.busy&&!self.code.trim().is_empty(),egui::Button::new("Lier Discord")).clicked(){let c=Client{url:self.service_url.trim().into(),token:String::new(),demo:None};let code=self.code.trim().to_owned();let url=c.url.clone();self.work(ctx,Job::Login(url),move||c.call("POST","/auth/redeem",json!({"code":code})));}
+            ui.separator();ui.strong("OCR Windows · uniquement à la demande");ui.label("Rectangle du NOM dans le cadre de cible : gauche, haut, droite, bas. Coordonnées écran physiques, compatibles multi-écran.");ui.text_edit_singleline(&mut self.rect_text);
+            if ui.button("Enregistrer la zone OCR").clicked(){let parsed=self.rect_text.split(',').map(|v|v.trim().parse::<i32>()).collect::<std::result::Result<Vec<_>,_>>();match parsed.ok().and_then(|v|<[i32;4]>::try_from(v).ok()).filter(|r|r[2]>r[0]&&r[3]>r[1]&&(r[2]as i64-r[0]as i64)<=2000&&(r[3]as i64-r[1]as i64)<=600){Some(rect)=>{self.config.rect=Some(rect);self.status=match self.persist(){Ok(())=>"Zone OCR enregistrée. Ctrl+Alt+F pour lire la cible.".into(),Err(e)=>e.to_string()};},None=>self.status="Rectangle invalide ; sélectionne une zone de 2000 × 600 maximum.".into()}}
+            ui.weak("Fenêtré sans bordure recommandé. Reconfigurer après changement de résolution ou de taille d’interface.");
+            ui.separator();ui.small(format!("Données locales : {}",self.dir.display()));
+            ui.small("Prototype : jeton local en clair (24 h), carnet non chiffré. Aucun relevé de performance validé pour le moment.");
+        });
+        if !open {
+            self.settings = false;
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll(ctx);
+        for event in self.hotkeys.poll() {
+            match event {
+                1 => self.scan(ctx),
+                2 => {
+                    self.hidden = !self.hidden;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(!self.hidden));
+                }
+                99 => {
+                    self.status =
+                        "Un raccourci global est déjà utilisé ; les boutons restent disponibles."
+                            .into()
+                }
+                _ => {}
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && !self.save_note() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        egui::TopBottomPanel::top("header").show(ctx, |ui| {
+            ui.add_space(10.);
+            ui.horizontal(|ui| {
+                ui.heading(
+                    RichText::new("NEXUS")
+                        .color(Color32::from_rgb(237, 191, 120))
+                        .size(28.),
+                );
+                ui.weak("COMPAGNON RP · PROTOTYPE RUST");
+                if self.client.demo.is_some() {
+                    ui.colored_label(Color32::LIGHT_BLUE, "DÉMO LOCALE");
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let old = self.config.active.clone();
+                let own = self.own();
+                let mut selected = old.clone();
+                egui::ComboBox::from_id_salt("active")
+                    .selected_text(
+                        own.iter()
+                            .find(|c| c.id == old)
+                            .map(|c| c.name.as_str())
+                            .unwrap_or("Mon personnage actif"),
+                    )
+                    .show_ui(ui, |ui| {
+                        for c in own {
+                            ui.selectable_value(&mut selected, c.id, &c.name);
+                        }
+                    });
+                if selected != old && self.save_note() {
+                    self.config.active = selected;
+                    if let Err(e) = self.load_note().and_then(|_| self.persist()) {
+                        self.status = e.to_string();
+                    }
+                }
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Actualiser"))
+                    .clicked()
+                {
+                    self.refresh(ctx);
+                }
+                if ui.button("Paramètres").clicked() {
+                    self.settings = true;
+                }
+                if ui.checkbox(&mut self.always_on_top, "Au-dessus").changed() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                        if self.always_on_top {
+                            egui::WindowLevel::AlwaysOnTop
+                        } else {
+                            egui::WindowLevel::Normal
+                        },
+                    ));
+                }
+                if ui.checkbox(&mut self.compact, "Compact").changed() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(if self.compact {
+                        egui::vec2(700., 620.)
+                    } else {
+                        egui::vec2(1080., 760.)
+                    }));
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, 0, "Personnages & carnet");
+                ui.selectable_value(&mut self.tab, 1, "Scènes RP");
+                ui.selectable_value(&mut self.tab, 2, "Lieux & menus");
+            });
+            ui.add_space(5.);
+        });
+        egui::TopBottomPanel::bottom("status").show(ctx,|ui|{ui.horizontal_wrapped(|ui|{if self.busy{ui.spinner();}ui.label(&self.status);});ui.small("Ctrl+Alt+F : lire la cible · Ctrl+Alt+O : afficher / masquer · Carnets strictement locaux");});
+        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
+            0 => self.profile_ui(ui, ctx),
+            1 => {
+                egui::ScrollArea::vertical().show(ui, |ui| self.scenes_ui(ui, ctx));
+            }
+            _ => {
+                egui::ScrollArea::vertical().show(ui, |ui| self.places_ui(ui));
+            }
+        });
+        self.editor_ui(ctx);
+        self.settings_ui(ctx);
+        if let Some(mut name) = self.ocr_name.take() {
+            let mut confirm = false;
+            let mut cancel = false;
+            egui::Window::new("Confirmer le nom reconnu").collapsible(false).show(ctx,|ui|{ui.label("Corrige le nom si nécessaire. Aucun rapprochement approximatif automatique.");ui.text_edit_singleline(&mut name);ui.horizontal(|ui|{confirm=ui.button("Ouvrir sa fiche").clicked();cancel=ui.button("Annuler").clicked();});});
+            if confirm {
+                let server = self
+                    .own()
+                    .iter()
+                    .find(|c| c.id == self.config.active)
+                    .map(|c| c.server.clone());
+                if let Some(server) = server {
+                    if !name.trim().is_empty() {
+                        let c = self
+                            .config
+                            .characters
+                            .iter()
+                            .find(|c| key(&c.name) == key(&name) && key(&c.server) == key(&server))
+                            .cloned()
+                            .unwrap_or(Character {
+                                name: name.trim().into(),
+                                server,
+                                ..Default::default()
+                            });
+                        self.select(c);
+                        self.tab = 0;
+                    }
+                } else {
+                    self.status = "Choisis ton personnage actif.".into();
+                }
+            } else if !cancel {
+                self.ocr_name = Some(name);
+            }
+        }
+    }
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_note();
+        let _ = self.persist();
+    }
+}

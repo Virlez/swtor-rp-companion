@@ -1,0 +1,39 @@
+name: Rust checks and Windows build
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo test --locked --no-default-features --features server --all-targets
+      - run: cargo clippy --locked --no-default-features --features server --all-targets -- -D warnings
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --all-targets
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo build --locked --release --bins
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path package
+          Copy-Item target/release/nexus-desktop.exe,target/release/nexus-server.exe,target/release/nexus-register-discord.exe,scripts/demo.cmd,README.md -Destination package
+          Copy-Item docs -Destination package -Recurse
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nexus-windows-prototype
+          path: package/

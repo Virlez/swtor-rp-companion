@@ -1,0 +1,17 @@
+# Vérifications du 16 novembre 2026
+
+Environnement de développement Linux, Rust stable 1.100.0. Cible Windows `x86_64-pc-windows-gnu` ; compilation croisée avec MinGW.
+
+Vérifications effectuées :
+
+- `cargo fmt --all -- --check` : réussi.
+- Tests métier et API, features `server` : **14 réussis** (11 métier, 3 API/Discord).
+- Vérification Clippy de toutes les cibles Windows avec `-D warnings` : réussie.
+- Application native lancée en démo sous Linux dans un affichage X11 virtuel : consultation d’une fiche, ouverture du carnet, écriture locale et consultation d’une scène avec menu observées.
+- Essai HTTP du serveur démo : trois fiches et deux scènes retournées ; consultation de la scène privée par le compte non invité refusée avec HTTP 403.
+
+L’aperçu `preview.png` est une capture réelle de l’application native. Le paquet Windows provient d’une compilation croisée ; son exécution sous Windows n’a pas été testée dans cet environnement.
+
+Restent à valider : capture/OCR dans SWTOR, restauration de fenêtre par raccourci sous Windows, réglages DPI et multi-écrans, performances FPS/RAM, configuration réelle des interactions Discord et signature/installation des exécutables. Les tests de signatures utilisent des requêtes de test signées, pas un serveur Discord réel.
+
+Le workflow GitHub est fourni mais son exécution dépend de la mise en ligne du dépôt. Aucun hébergement communautaire ou serveur Discord n’a été configuré automatiquement.

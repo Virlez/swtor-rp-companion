@@ -1,0 +1,11 @@
+#[cfg(feature = "server")]
+pub mod api;
+#[cfg(feature = "desktop")]
+pub mod desktop;
+#[cfg(feature = "server")]
+pub mod discord;
+pub mod model;
+pub mod notebook;
+#[cfg(feature = "desktop")]
+pub mod ocr;
+pub mod store;
