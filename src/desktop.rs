@@ -440,76 +440,287 @@ impl App {
             Ok(serde_json::to_value(crate::ocr::recognize(rect)?)?)
         });
     }
+    fn create_private(&mut self) {
+        if self.config.active.is_empty() {
+            self.status = "Choisis ton personnage actif avant de créer une fiche privée.".into();
+            return;
+        }
+        let server = self
+            .own()
+            .iter()
+            .find(|c| c.id == self.config.active)
+            .map(|c| c.server.clone())
+            .unwrap_or_default();
+        self.editor = Some(Editor::Private(PrivateEntry {
+            observer: self.observer(),
+            server,
+            ..Default::default()
+        }));
+    }
+
+    fn notebook_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Mon carnet…", |ui| {
+            ui.set_min_width(180.);
+            ui.add_enabled_ui(!self.config.active.is_empty(), |ui| {
+                if ui.button("Exporter mes fiches privées").clicked() && self.save_note() {
+                    ui.close_menu();
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_file_name("private-export.json")
+                        .save_file()
+                    {
+                        self.status = match self.book.export(&path, &self.observer()) {
+                            Ok(()) => {
+                                "Export créé. Ce fichier contient tes notes privées en clair."
+                                    .into()
+                            }
+                            Err(e) => e.to_string(),
+                        };
+                    }
+                }
+                if ui.button("Importer un carnet").clicked() && self.save_note() {
+                    ui.close_menu();
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Carnet JSON", &["json"])
+                        .pick_file()
+                    {
+                        self.status = match self.book.import(&path, &self.observer()) {
+                            Ok(n) => {
+                                let _ = self.load_note();
+                                format!("{n} fiches importées ; fiches existantes conservées.")
+                            }
+                            Err(e) => e.to_string(),
+                        };
+                    }
+                }
+            });
+            ui.separator();
+            ui.small("Privé · enregistré sur cet ordinateur");
+        });
+    }
+
     fn profile_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.heading("Personnages");
+                ui.label(
+                    RichText::new("Annuaire de la communauté et regards personnels.")
+                        .size(12.)
+                        .color(theme::MUTED),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        !self.busy,
+                        egui::Button::new(RichText::new("Lire la cible").color(theme::GOLD))
+                            .fill(theme::GOLD.gamma_multiply(0.10)),
+                    )
+                    .on_hover_text("Reconnaître le nom de la cible · Ctrl+Alt+F")
+                    .clicked()
+                {
+                    self.scan(ctx);
+                }
+            });
+        });
+        ui.add_space(8.);
+        let height = ui.available_height();
+        let width = if ui.available_width() < 820. {
+            190.
+        } else {
+            245.
+        };
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| self.profile_list(ui, width, height),
+            );
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| self.profile_detail(ui, ctx, height),
+            );
+        });
+    }
+
+    fn profile_list(&mut self, ui: &mut egui::Ui, width: f32, height: f32) {
+        theme::card().inner_margin(12).show(ui, |ui| {
+            ui.set_width(width - 26.);
+            theme::caption(ui, "ANNUAIRE");
             ui.add(
                 egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Rechercher un personnage…")
-                    .desired_width(220.),
+                    .hint_text("Rechercher un nom…")
+                    .desired_width(f32::INFINITY),
             );
-            if ui.button("Lire la cible").clicked() {
-                self.scan(ctx);
-            }
-            if ui.button("+ Fiche privée").clicked() {
-                if self.config.active.is_empty() {
-                    self.status = "Crée d’abord ta fiche et choisis ton personnage actif.".into();
-                } else {
-                    let server = self
-                        .own()
-                        .iter()
-                        .find(|c| c.id == self.config.active)
-                        .map(|c| c.server.clone())
-                        .unwrap_or_default();
-                    self.editor = Some(Editor::Private(PrivateEntry {
-                        observer: self.observer(),
-                        server,
+            let mut targets = self.config.characters.clone();
+            for entry in self.book.entries(&self.observer()).unwrap_or_default() {
+                if !targets.iter().any(|c| {
+                    key(&c.name) == key(&entry.name) && key(&c.server) == key(&entry.server)
+                }) {
+                    targets.push(Character {
+                        name: entry.name,
+                        server: entry.server,
                         ..Default::default()
-                    }));
+                    });
                 }
             }
-            if ui.button("+ Ma fiche publique").clicked() {
-                self.editor = Some(Editor::Character(Character {
-                    server: "The Leviathan".into(),
-                    ..Default::default()
-                }));
-            }
-        });
-        ui.separator();
-        let available = ui.available_size();
-        ui.horizontal_top(|ui|{
-            ui.allocate_ui_with_layout(egui::vec2(if self.compact{150.}else{220.},available.y),egui::Layout::top_down(egui::Align::Min),|ui|{
-                ui.set_min_width(if self.compact{150.}else{210.});
-                egui::ScrollArea::vertical().id_salt("people").show(ui,|ui|{
-                    let mut targets=self.config.characters.clone();
-                    for e in self.book.entries(&self.observer()).unwrap_or_default(){if !targets.iter().any(|c|key(&c.name)==key(&e.name)&&key(&c.server)==key(&e.server)){targets.push(Character{name:e.name,server:e.server,..Default::default()});}}
-                    let query=key(&self.query);
-                    for c in targets.into_iter().filter(|c|key(&c.name).contains(&query)){
-                        let selected=self.target.as_ref().is_some_and(|t|key(&t.name)==key(&c.name)&&key(&t.server)==key(&c.server));
-                        if ui.selectable_label(selected,format!("{} {}",if c.id.is_empty(){"[L]"}else{"[P]"},c.name)).on_hover_text(&c.server).clicked(){self.select(c);}
+            targets.sort_by_key(|c| key(&c.name));
+            let query = key(&self.query);
+            let mut count = 0;
+            egui::ScrollArea::vertical()
+                .id_salt("people")
+                .max_height((height - 190.).max(80.))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for c in targets
+                        .into_iter()
+                        .filter(|c| key(&c.name).contains(&query))
+                    {
+                        count += 1;
+                        let selected = self.target.as_ref().is_some_and(|t| {
+                            key(&t.name) == key(&c.name) && key(&t.server) == key(&c.server)
+                        });
+                        let color = if c.id.is_empty() {
+                            theme::TEAL
+                        } else {
+                            theme::GOLD
+                        };
+                        let row = egui::Frame::NONE
+                            .fill(if selected {
+                                theme::GOLD.gamma_multiply(0.08)
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(egui::Stroke::new(
+                                1_f32,
+                                if selected {
+                                    theme::GOLD.gamma_multiply(0.3)
+                                } else {
+                                    Color32::TRANSPARENT
+                                },
+                            ))
+                            .corner_radius(9)
+                            .inner_margin(8)
+                            .show(ui, |ui| {
+                                ui.set_min_width((width - 46.).max(60.));
+                                ui.horizontal(|ui| {
+                                    theme::avatar(ui, &c.name, color, 32.);
+                                    ui.vertical(|ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&c.name).size(14.).strong(),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.label(
+                                            RichText::new(if c.id.is_empty() {
+                                                "Fiche personnelle"
+                                            } else {
+                                                "Fiche communautaire"
+                                            })
+                                            .size(10.)
+                                            .color(theme::MUTED),
+                                        );
+                                    });
+                                });
+                            });
+                        let response = row
+                            .response
+                            .interact(egui::Sense::click())
+                            .on_hover_text(&c.server);
+                        if response.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if response.clicked() {
+                            self.select(c);
+                        }
                     }
-                    ui.add_space(20.);ui.small("[P] Communautaire\n[L] Personnelle locale");
-                    if ui.button("Exporter mon carnet").clicked()&&!self.config.active.is_empty()&&self.save_note(){if let Some(path)=rfd::FileDialog::new().set_file_name("private-export.json").save_file(){self.status=match self.book.export(&path,&self.observer()){Ok(())=>"Export créé : il contient tes données privées en clair.".into(),Err(e)=>e.to_string()};}}
-                    if ui.button("Importer un carnet").clicked()&&!self.config.active.is_empty()&&self.save_note(){if let Some(path)=rfd::FileDialog::new().add_filter("Carnet JSON",&["json"]).pick_file(){self.status=match self.book.import(&path,&self.observer()){Ok(n)=>format!("{n} fiches importées ; fiches existantes conservées."),Err(e)=>e.to_string()};}}
+                    if count == 0 {
+                        ui.label(RichText::new("Aucun personnage trouvé.").color(theme::MUTED));
+                    }
                 });
-            });ui.separator();
-            ui.vertical(|ui|{
-                let Some(target)=self.target.clone() else{ui.heading("Un personnage, plusieurs regards.");ui.label("Sélectionne une fiche ou lis le nom de ta cible en jeu.");ui.add_space(15.);ui.label("Ton carnet reste propre à ton personnage actif. Tu peux créer une fiche privée même si une fiche publique existe.");return};
-                ui.heading(&target.name);ui.weak(&target.server);
-                ui.horizontal(|ui|{ui.selectable_value(&mut self.section,0,"RP observable");ui.selectable_value(&mut self.section,1,"Hors RP");ui.selectable_value(&mut self.section,2,"Mon carnet privé");});ui.separator();
-                egui::ScrollArea::vertical().id_salt("detail").max_height((available.y-140.).max(140.)).show(ui,|ui|{
-                    if self.section==2 && !self.config.active.is_empty() {
-                        ui.colored_label(Color32::from_rgb(237,191,120),"LOCAL · Ce que mon personnage sait ou croit savoir");
+            ui.separator();
+            ui.menu_button("+ Créer une fiche", |ui| {
+                if ui.button("Une fiche privée").clicked() {
+                    self.create_private();
+                    ui.close_menu();
+                }
+                if ui.button("Ma fiche communautaire").clicked() {
+                    self.editor = Some(Editor::Character(Character {
+                        server: "The Leviathan".into(),
+                        ..Default::default()
+                    }));
+                    ui.close_menu();
+                }
+            });
+            self.notebook_menu(ui);
+        });
+    }
+
+    fn profile_detail(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, height: f32) {
+        theme::card().inner_margin(20).show(ui,|ui|{
+            ui.set_min_size(egui::vec2(ui.available_width(),(height-42.).max(130.)));
+            let Some(target)=self.target.clone() else{
+                ui.add_space(30.);
+                theme::avatar(ui,"RP",theme::GOLD,56.);
+                ui.add_space(12.);
+                ui.heading("Retrouve un personnage");
+                ui.label(RichText::new("Sélectionne une fiche dans l’annuaire ou lis le nom de ta cible en jeu.").color(theme::MUTED));
+                ui.add_space(12.);
+                if ui.button("Lire le nom de ma cible").clicked(){self.scan(ctx);}
+                ui.add_space(20.);
+                ui.separator();
+                theme::caption(ui,"TON POINT DE VUE RESTE PRIVÉ");
+                ui.label("Chaque personnage actif possède son propre carnet. Tu peux y décrire une personne, même sans fiche publique.");
+                if ui.link("Créer une fiche personnelle").clicked(){self.create_private();}
+                return;
+            };
+            ui.horizontal(|ui|{
+                theme::avatar(ui,&target.name,theme::GOLD,46.);
+                ui.vertical(|ui|{ui.label(RichText::new(&target.name).size(24.).strong());ui.label(RichText::new(&target.server).size(12.).color(theme::MUTED));});
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    theme::badge(ui,if target.id.is_empty(){"PERSONNELLE"}else{"COMMUNAUTAIRE"},if target.id.is_empty(){theme::TEAL}else{theme::GOLD});
+                });
+            });
+            ui.add_space(8.);
+            let narrow=ui.available_width()<450.;
+            ui.horizontal(|ui|{
+                for (section,label) in [(0,if narrow{"RP"}else{"RP observable"}),(1,"Hors RP"),(2,if narrow{"Carnet privé"}else{"Mon carnet privé"})]{
+                    let selected=self.section==section;
+                    if ui.add(egui::Button::new(RichText::new(label).color(if selected{theme::TEAL}else{theme::MUTED})).fill(if selected{theme::TEAL.gamma_multiply(0.1)}else{Color32::TRANSPARENT})).clicked(){self.section=section;}
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().id_salt("detail").max_height((height-185.).max(75.)).auto_shrink([false,false]).show(ui,|ui|{
+                if self.section==2{
+                    theme::caption(ui,"MON PERSONNAGE SAIT OU CROIT SAVOIR…");
+                    ui.label(RichText::new("Ces informations restent sur ce PC et ne sont jamais publiées.").size(12.).color(theme::MUTED));
+                    ui.add_enabled_ui(!self.config.active.is_empty(),|ui|{
                         ui.label("Description personnelle");
-                        self.dirty|=ui.add(egui::TextEdit::multiline(&mut self.note.description).desired_rows(5).desired_width(f32::INFINITY)).changed();
+                        self.dirty|=ui.add(egui::TextEdit::multiline(&mut self.note.description).hint_text("Son apparence, sa voix, ce que j’ai remarqué…").desired_rows(3).desired_width(f32::INFINITY)).changed();
                         ui.label("Notes de rencontre");
-                        self.dirty|=ui.add(egui::TextEdit::multiline(&mut self.note.notes).desired_rows(7).desired_width(f32::INFINITY)).changed();
-                        if ui.button(if self.dirty{"Enregistrer les modifications"}else{"Carnet enregistré"}).clicked(){if self.config.active.is_empty(){self.status="Choisis ton personnage actif.".into();}else{self.dirty=true;self.save_note();}}
-                    }else{let content=if self.section==0{&target.rp}else{&target.hrp};ui.label(if content.is_empty(){"Aucune information publique. Le carnet privé reste disponible."}else{content});}
-                });
+                        self.dirty|=ui.add(egui::TextEdit::multiline(&mut self.note.notes).hint_text("Ce que j’ai appris au fil des scènes…").desired_rows(5).desired_width(f32::INFINITY)).changed();
+                    });
+                    if self.config.active.is_empty(){ui.label("Choisis ton personnage actif pour écrire dans son carnet.");}
+                }else{
+                    theme::caption(ui,if self.section==0{"CE QUI EST OBSERVABLE EN RP"}else{"INFORMATIONS HORS PERSONNAGE"});
+                    ui.add_space(4.);
+                    let content=if self.section==0{&target.rp}else{&target.hrp};
+                    if content.is_empty(){ui.label(RichText::new("Aucune information publique pour le moment.").color(theme::MUTED));if ui.link("Prendre mes propres notes").clicked(){self.section=2;}}
+                    else{ui.label(content);}
+                }
+            });
+            ui.separator();
+            ui.horizontal_wrapped(|ui|{
+                if self.section==2{
+                    if ui.add_enabled(self.dirty&&!self.config.active.is_empty(),egui::Button::new(RichText::new("Enregistrer mon carnet").color(theme::TEAL))).clicked(){self.save_note();}
+                    if !self.dirty{ui.label(RichText::new("Enregistré localement").size(11.).color(theme::MUTED));}
+                }
                 if target.owner==self.config.user.id&&!target.id.is_empty()&&ui.button("Modifier ma fiche publique").clicked(){self.editor=Some(Editor::Character(target));}
             });
         });
     }
+
     fn scenes_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if ui.button("+ Créer une scène").clicked() {
             self.editor = Some(Editor::Scene(Scene::default()));

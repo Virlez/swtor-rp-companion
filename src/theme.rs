@@ -111,6 +111,31 @@ pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
         });
 }
 
+pub fn avatar(ui: &mut egui::Ui, name: &str, color: Color32, size: f32) {
+    let initials = name
+        .split_whitespace()
+        .take(2)
+        .filter_map(|s| s.chars().next())
+        .collect::<String>()
+        .to_uppercase();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, 9, color.gamma_multiply(0.10));
+    ui.painter().rect_stroke(
+        rect,
+        9,
+        Stroke::new(1_f32, color.gamma_multiply(0.3)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        initials,
+        FontId::proportional(size * 0.34),
+        color,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
