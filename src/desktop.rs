@@ -157,6 +157,7 @@ pub struct App {
     always_on_top: bool,
     compact: bool,
     hidden: bool,
+    initialize_window: bool,
     hotkeys: crate::ocr::Hotkeys,
 }
 
@@ -223,6 +224,7 @@ impl App {
             always_on_top: true,
             compact: false,
             hidden: false,
+            initialize_window: true,
             hotkeys: crate::ocr::Hotkeys::new(&cc.egui_ctx),
         };
         if demo || !this.client.token.is_empty() {
@@ -459,7 +461,7 @@ impl App {
     }
 
     fn notebook_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("Mon carnet…", |ui| {
+        ui.menu_button("Carnet…", |ui| {
             ui.set_min_width(180.);
             ui.add_enabled_ui(!self.config.active.is_empty(), |ui| {
                 if ui.button("Exporter mes fiches privées").clicked() && self.save_note() {
@@ -499,14 +501,17 @@ impl App {
     }
 
     fn profile_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let tight = ui.available_height() < 360.;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.heading("Personnages");
-                ui.label(
-                    RichText::new("Annuaire de la communauté et regards personnels.")
-                        .size(12.)
-                        .color(theme::MUTED),
-                );
+                if !tight {
+                    ui.label(
+                        RichText::new("Annuaire de la communauté et regards personnels.")
+                            .size(12.)
+                            .color(theme::MUTED),
+                    );
+                }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -523,7 +528,7 @@ impl App {
             });
         });
         ui.add_space(8.);
-        let height = ui.available_height();
+        let height = (ui.available_height() - 8.).max(100.);
         let width = if ui.available_width() < 820. {
             190.
         } else {
@@ -569,7 +574,8 @@ impl App {
             let mut count = 0;
             egui::ScrollArea::vertical()
                 .id_salt("people")
-                .max_height((height - 190.).max(80.))
+                .max_height((height - 148.).max(24.))
+                .min_scrolled_height(24.)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for c in targets
@@ -640,20 +646,22 @@ impl App {
                     }
                 });
             ui.separator();
-            ui.menu_button("+ Créer une fiche", |ui| {
-                if ui.button("Une fiche privée").clicked() {
-                    self.create_private();
-                    ui.close_menu();
-                }
-                if ui.button("Ma fiche communautaire").clicked() {
-                    self.editor = Some(Editor::Character(Character {
-                        server: "The Leviathan".into(),
-                        ..Default::default()
-                    }));
-                    ui.close_menu();
-                }
+            ui.horizontal(|ui| {
+                ui.menu_button("+ Fiche", |ui| {
+                    if ui.button("Une fiche privée").clicked() {
+                        self.create_private();
+                        ui.close_menu();
+                    }
+                    if ui.button("Ma fiche communautaire").clicked() {
+                        self.editor = Some(Editor::Character(Character {
+                            server: "The Leviathan".into(),
+                            ..Default::default()
+                        }));
+                        ui.close_menu();
+                    }
+                });
+                self.notebook_menu(ui);
             });
-            self.notebook_menu(ui);
         });
     }
 
@@ -661,8 +669,9 @@ impl App {
         theme::card().inner_margin(20).show(ui,|ui|{
             ui.set_min_size(egui::vec2(ui.available_width(),(height-42.).max(130.)));
             let Some(target)=self.target.clone() else{
-                ui.add_space(30.);
-                theme::avatar(ui,"RP",theme::GOLD,56.);
+                egui::ScrollArea::vertical().id_salt("empty-profile").max_height((height-50.).max(60.)).auto_shrink([false,false]).show(ui,|ui|{
+                ui.add_space(if height<330.{8.}else{30.});
+                theme::avatar(ui,"R P",theme::GOLD,56.);
                 ui.add_space(12.);
                 ui.heading("Retrouve un personnage");
                 ui.label(RichText::new("Sélectionne une fiche dans l’annuaire ou lis le nom de ta cible en jeu.").color(theme::MUTED));
@@ -673,17 +682,23 @@ impl App {
                 theme::caption(ui,"TON POINT DE VUE RESTE PRIVÉ");
                 ui.label("Chaque personnage actif possède son propre carnet. Tu peux y décrire une personne, même sans fiche publique.");
                 if ui.link("Créer une fiche personnelle").clicked(){self.create_private();}
+                });
                 return;
             };
+            let narrow=ui.available_width()<450.;
             ui.horizontal(|ui|{
                 theme::avatar(ui,&target.name,theme::GOLD,46.);
-                ui.vertical(|ui|{ui.label(RichText::new(&target.name).size(24.).strong());ui.label(RichText::new(&target.server).size(12.).color(theme::MUTED));});
+                let name_width=(ui.available_width()-if narrow{96.}else{148.}).max(65.);
+                ui.allocate_ui_with_layout(egui::vec2(name_width,46.),egui::Layout::top_down(egui::Align::Min),|ui|{
+                    ui.add(egui::Label::new(RichText::new(&target.name).size(24.).strong()).truncate()).on_hover_text(&target.name);
+                    ui.add(egui::Label::new(RichText::new(&target.server).size(12.).color(theme::MUTED)).truncate());
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                    theme::badge(ui,if target.id.is_empty(){"PERSONNELLE"}else{"COMMUNAUTAIRE"},if target.id.is_empty(){theme::TEAL}else{theme::GOLD});
+                    let label=if target.id.is_empty(){if narrow{"PRIVÉE"}else{"PERSONNELLE"}}else if narrow{"PUBLIQUE"}else{"COMMUNAUTAIRE"};
+                    theme::badge(ui,label,if target.id.is_empty(){theme::TEAL}else{theme::GOLD});
                 });
             });
             ui.add_space(8.);
-            let narrow=ui.available_width()<450.;
             ui.horizontal(|ui|{
                 for (section,label) in [(0,if narrow{"RP"}else{"RP observable"}),(1,"Hors RP"),(2,if narrow{"Carnet privé"}else{"Mon carnet privé"})]{
                     let selected=self.section==section;
@@ -691,7 +706,9 @@ impl App {
                 }
             });
             ui.separator();
-            egui::ScrollArea::vertical().id_salt("detail").max_height((height-185.).max(75.)).auto_shrink([false,false]).show(ui,|ui|{
+            let has_actions=self.section==2||(target.owner==self.config.user.id&&!target.id.is_empty());
+            let body_height=(ui.available_height()-if has_actions{60.}else{12.}).max(12.);
+            egui::ScrollArea::vertical().id_salt("detail").max_height(body_height).min_scrolled_height(12.).auto_shrink([false,false]).show(ui,|ui|{
                 if self.section==2{
                     theme::caption(ui,"MON PERSONNAGE SAIT OU CROIT SAVOIR…");
                     ui.label(RichText::new("Ces informations restent sur ce PC et ne sont jamais publiées.").size(12.).color(theme::MUTED));
@@ -710,27 +727,34 @@ impl App {
                     else{ui.label(content);}
                 }
             });
-            ui.separator();
+            if has_actions{ui.separator();
             ui.horizontal_wrapped(|ui|{
                 if self.section==2{
                     if ui.add_enabled(self.dirty&&!self.config.active.is_empty(),egui::Button::new(RichText::new("Enregistrer mon carnet").color(theme::TEAL))).clicked(){self.save_note();}
-                    if !self.dirty{ui.label(RichText::new("Enregistré localement").size(11.).color(theme::MUTED));}
+                    if !self.dirty&&!narrow{ui.label(RichText::new("Carnet local").size(11.).color(theme::MUTED));}
                 }
                 if target.owner==self.config.user.id&&!target.id.is_empty()&&ui.button("Modifier ma fiche publique").clicked(){self.editor=Some(Editor::Character(target));}
-            });
+            });}
         });
     }
 
     fn scenes_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.heading("Scènes RP");
-                ui.label(
-                    RichText::new("Retrouve une scène et déclare la présence de ton personnage.")
+            let width = (ui.available_width() - 175.).max(150.);
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 48.),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.heading("Scènes RP");
+                    ui.label(
+                        RichText::new(
+                            "Retrouve une scène et déclare la présence de ton personnage.",
+                        )
                         .size(12.)
                         .color(theme::MUTED),
-                );
-            });
+                    );
+                },
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("+ Créer une scène").clicked() {
                     self.editor = Some(Editor::Scene(Scene::default()));
@@ -770,20 +794,34 @@ impl App {
                             },
                             38.,
                         );
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(&scene.title).size(16.).strong());
-                            ui.label(
-                                RichText::new(if scene.locked {
-                                    "Sur invitation · accès réservé"
-                                } else if scene.private {
-                                    "Scène privée · accès autorisé"
-                                } else {
-                                    "Scène publique · ouverte à la communauté"
-                                })
-                                .size(12.)
-                                .color(theme::MUTED),
-                            );
-                        });
+                        let width = (ui.available_width() - 110.).max(90.);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width, 38.),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&scene.title).size(16.).strong(),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&scene.title);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(if scene.locked {
+                                            "Sur invitation · accès réservé"
+                                        } else if scene.private {
+                                            "Scène privée · accès autorisé"
+                                        } else {
+                                            "Scène publique · ouverte à la communauté"
+                                        })
+                                        .size(12.)
+                                        .color(theme::MUTED),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             open = ui
                                 .add_enabled(
@@ -815,7 +853,18 @@ impl App {
             theme::card().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.heading(&s.title);
+                    let width = (ui.available_width() - 105.).max(90.);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, 30.),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(&s.title).size(23.).strong())
+                                    .truncate(),
+                            )
+                            .on_hover_text(&s.title);
+                        },
+                    );
                     theme::badge(
                         ui,
                         if s.private { "PRIVÉE" } else { "PUBLIQUE" },
@@ -901,14 +950,20 @@ impl App {
 
     fn places_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.heading("Lieux & menus");
-                ui.label(
-                    RichText::new("Les adresses et les cartes de la communauté.")
-                        .size(12.)
-                        .color(theme::MUTED),
-                );
-            });
+            let width = (ui.available_width() - if self.config.user.moderator { 170. } else { 0. })
+                .max(150.);
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 48.),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.heading("Lieux & menus");
+                    ui.label(
+                        RichText::new("Les adresses et les cartes de la communauté.")
+                            .size(12.)
+                            .color(theme::MUTED),
+                    );
+                },
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.config.user.moderator && ui.button("+ Créer un lieu").clicked() {
                     self.editor = Some(Editor::Place(Place::default()));
@@ -1031,7 +1086,7 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new("Paramètres").open(&mut open).default_width(520.).show(ctx,|ui|{
+        egui::Window::new("Paramètres").open(&mut open).default_width(520.).vscroll(true).show(ctx,|ui|{
             ui.label("Service communautaire (HTTPS hors localhost)");
             ui.text_edit_singleline(&mut self.service_url);
             ui.label("Code privé reçu avec /lier sur Discord");
@@ -1044,7 +1099,7 @@ impl App {
             ui.separator();
             ui.strong("Apparence de l’overlay");
             self.opacity_control(ui, ctx);
-            ui.small("Le fond laisse voir le jeu. Le texte et les champs restent lisibles.");
+            ui.small("Le fond laisse voir le jeu sans estomper le texte. Augmente l’opacité si le décor est très clair.");
             ui.separator();
             ui.strong("Zone OCR · nom de la cible");
             ui.label("Place un cadre directement sur le nom en jeu, puis ajuste-le à la souris.");
@@ -1174,7 +1229,11 @@ impl App {
                             egui::vec2(1080., 760.)
                         }));
                     }
-                    if ui.button("Connexion Discord et zone OCR").clicked() {
+                    if ui
+                        .button("Paramètres…")
+                        .on_hover_text("Connexion Discord, apparence et zone OCR")
+                        .clicked()
+                    {
                         self.settings = true;
                         ui.close_menu();
                     }
@@ -1220,67 +1279,95 @@ impl App {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.inner_margin(8))
             .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(self.config.appearance.background())
-                    .corner_radius(16)
-                    .stroke(egui::Stroke::new(1_f32, theme::LINE))
-                    .inner_margin(18)
-                    .show(ui, |ui| {
-                        ui.set_min_size(ui.available_size());
-                        self.titlebar(ui, ctx);
-                        ui.add_space(6.);
-                        self.navigation(ui, ctx);
-                        ui.add_space(4.);
-                        ui.separator();
-                        let size = egui::vec2(
-                            ui.available_width(),
-                            (ui.available_height() - 38.).max(100.),
-                        );
-                        ui.allocate_ui_with_layout(
-                            size,
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
-                                match self.tab {
-                                    0 => self.profile_ui(ui, ctx),
-                                    1 => {
-                                        egui::ScrollArea::vertical()
-                                            .show(ui, |ui| self.scenes_ui(ui, ctx));
-                                    }
-                                    _ => {
-                                        egui::ScrollArea::vertical()
-                                            .show(ui, |ui| self.places_ui(ui));
-                                    }
-                                }
-                            },
-                        );
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            if self.busy {
-                                ui.spinner();
-                            } else {
-                                let (r, _) = ui
-                                    .allocate_exact_size(egui::vec2(6., 6.), egui::Sense::hover());
-                                ui.painter().circle_filled(r.center(), 3., theme::TEAL);
-                            }
-                            let shortcut_width = if self.compact { 0. } else { 260. };
-                            ui.add_sized(
-                                [(ui.available_width() - shortcut_width).max(60.), 18.],
-                                egui::Label::new(
-                                    RichText::new(&self.status).size(11.).color(theme::MUTED),
-                                )
-                                .truncate(),
+                let shell = ui.max_rect();
+                ui.painter()
+                    .rect_filled(shell, 16, self.config.appearance.background());
+                ui.painter().rect_stroke(
+                    shell,
+                    16,
+                    egui::Stroke::new(1_f32, theme::LINE),
+                    egui::StrokeKind::Inside,
+                );
+                let inner = shell.shrink(18.);
+                let mut header = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("overlay-header")
+                        .max_rect(inner)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                self.titlebar(&mut header, ctx);
+                header.add_space(6.);
+                self.navigation(&mut header, ctx);
+                header.add_space(4.);
+                header.separator();
+                let page_top = header.cursor().top();
+                drop(header);
+                let footer_rect = egui::Rect::from_min_max(
+                    egui::pos2(inner.left(), inner.bottom() - 20.),
+                    inner.max,
+                );
+                let pane_rect = egui::Rect::from_min_max(
+                    egui::pos2(inner.left(), page_top),
+                    egui::pos2(inner.right(), footer_rect.top() - 20.),
+                );
+                let mut pane = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("overlay-page")
+                        .max_rect(pane_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                pane.set_clip_rect(pane_rect.intersect(ui.clip_rect()));
+                match self.tab {
+                    0 => self.profile_ui(&mut pane, ctx),
+                    1 => {
+                        egui::ScrollArea::vertical().show(&mut pane, |ui| self.scenes_ui(ui, ctx));
+                    }
+                    _ => {
+                        egui::ScrollArea::vertical().show(&mut pane, |ui| self.places_ui(ui));
+                    }
+                }
+                drop(pane);
+                ui.painter().hline(
+                    inner.left()..=inner.right(),
+                    footer_rect.top() - 8.,
+                    egui::Stroke::new(1_f32, theme::LINE),
+                );
+                let mut footer = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("overlay-status")
+                        .max_rect(footer_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                if self.busy {
+                    footer.spinner();
+                } else {
+                    let (r, _) =
+                        footer.allocate_exact_size(egui::vec2(6., 6.), egui::Sense::hover());
+                    footer.painter().circle_filled(r.center(), 3., theme::TEAL);
+                }
+                let show_shortcuts = !self.compact && inner.width() > 800.;
+                let shortcut_width = if show_shortcuts { 270. } else { 0. };
+                footer.allocate_ui_with_layout(
+                    egui::vec2((footer.available_width() - shortcut_width).max(60.), 18.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&self.status).size(11.).color(theme::MUTED),
                             )
-                            .on_hover_text(&self.status);
-                            if !self.compact {
-                                ui.label(
-                                    RichText::new("Ctrl+Alt+F  cible   /   Ctrl+Alt+O  masquer")
-                                        .size(10.)
-                                        .color(theme::MUTED),
-                                );
-                            }
-                        });
-                    });
+                            .truncate(),
+                        )
+                        .on_hover_text(&self.status);
+                    },
+                );
+                if show_shortcuts {
+                    footer.label(
+                        RichText::new("Ctrl+Alt+F  cible   /   Ctrl+Alt+O  masquer")
+                            .size(10.)
+                            .color(theme::MUTED),
+                    );
+                }
+                drop(footer);
                 let corner = ui.max_rect().right_bottom() - egui::vec2(2., 2.);
                 let grip = egui::Rect::from_min_max(corner - egui::vec2(14., 14.), corner);
                 let response =
@@ -1305,6 +1392,7 @@ impl App {
                         egui::Stroke::new(1_f32, theme::MUTED),
                     );
                 }
+                ui.advance_cursor_after_rect(shell);
             });
     }
 
@@ -1358,6 +1446,12 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.initialize_window {
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::AlwaysOnTop,
+            ));
+            self.initialize_window = false;
+        }
         self.poll(ctx);
         for event in self.hotkeys.poll() {
             match event {

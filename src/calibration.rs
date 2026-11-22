@@ -167,7 +167,8 @@ impl Calibration {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         egui::CentralPanel::default().show(ctx,|ui|{
-            ui.heading("Régler la zone OCR");
+            let title=ui.heading("Régler la zone OCR").interact(egui::Sense::drag()).on_hover_text("Glisser le titre pour déplacer ce panneau");
+            if title.drag_started(){ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);}
             ui.label("Nom du personnage ciblé");
             ui.separator();
             ui.label("1. Affiche SWTOR avec une cible sélectionnée.");
