@@ -2,6 +2,9 @@
 
 ## Parcours fonctionnel
 
+- Régler l’opacité dans Options, vérifier que le texte n’est pas estompé et retrouver le réglage après relance. Essayer un fond clair et un fond sombre.
+- Déplacer la fenêtre par NEXUS, la réduire, la redimensionner et activer le format compact. Vérifier la présence des commandes et le défilement des cartes aux petites dimensions.
+
 - Créer une fiche depuis Discord, la modifier puis la retrouver dans l’application après Actualiser.
 - Vérifier la séparation RP / hors RP.
 - Créer une fiche privée pour une cible sans fiche puis pour une cible avec fiche ; vérifier qu’aucune donnée privée n’apparaît côté serveur.

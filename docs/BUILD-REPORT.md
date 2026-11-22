@@ -17,3 +17,13 @@ L’aperçu `preview.png` est une capture réelle de l’application native. Le 
 Restent à valider : capture/OCR dans SWTOR, restauration de fenêtre par raccourci sous Windows, réglages DPI et multi-écrans, performances FPS/RAM, configuration réelle des interactions Discord et signature/installation des exécutables. Les tests de signatures utilisent des requêtes de test signées, pas un serveur Discord réel.
 
 Le workflow GitHub de la version initiale (`07c743f`) a réussi, y compris tests, Clippy et compilation Windows native. Les modifications déclenchent à nouveau ce workflow. Aucun hébergement communautaire ou serveur Discord n’a été configuré automatiquement.
+
+## Refonte de l’interface — 22 novembre 2026
+
+- **22 tests réussis** avec les features par défaut : 20 tests existants, plus la compatibilité des anciens réglages et les limites d’opacité.
+- Clippy de toutes les cibles Windows, avec `-D warnings` : réussi.
+- Vérification visuelle native sous Linux/X11 sur un fond de test clair : transparence, sélection d’une fiche, carnet privé, petites dimensions et commandes de fenêtre.
+- Un changement d’opacité par le curseur a été enregistré, et une note a été sauvegardée depuis la nouvelle interface.
+- Les captures `preview.png` et `preview-compact.png` montrent l’application réelle, hors SWTOR.
+
+Ces contrôles ne remplacent pas un essai Windows dans SWTOR. La lisibilité dépend du décor et du niveau d’opacité choisi ; aucun nouveau chiffre de consommation mémoire ou de FPS n’a été mesuré.

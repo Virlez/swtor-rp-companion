@@ -18,13 +18,19 @@ Le mode démo fournit deux personnages jouables, une fiche tierce, un lieu ficti
 
 ![Aperçu de la démo native](docs/preview.png)
 
+L’overlay utilise des panneaux translucides et une fenêtre sans bordure. **Options → Opacité du fond** règle le fond de 45 à 100 % (78 % par défaut), sans estomper le texte. Le réglage est conservé sur ce PC. Les menus et formulaires restent plus opaques ; augmenter le fond si le décor du jeu est très clair.
+
+Déplacer la fenêtre en glissant le titre **NEXUS**, et la redimensionner par la poignée en bas à droite. **Options → Format compact** réduit son encombrement. Les cartes disposent de leur propre défilement aux petites tailles.
+
+![Format compact et menu d’opacité, capture hors jeu](docs/preview-compact.png)
+
 ## Parcours à essayer
 
 1. Choisir **Asha Venn** comme personnage actif, puis **Kael Ordo** dans la liste.
 2. Ouvrir **Mon carnet privé**, écrire une description et une note, puis enregistrer.
 3. Passer sur **Darth Soryn** : il possède son propre carnet, initialement vide.
 4. Créer une fiche privée pour un personnage absent de l’annuaire. Une fiche privée peut également coexister avec une fiche publique.
-5. Exporter un carnet, puis le réimporter. Les fiches déjà présentes sont conservées.
+5. Ouvrir **Carnet…** pour exporter un carnet, puis le réimporter. Les fiches déjà présentes sont conservées.
 6. Rejoindre la scène publique, consulter ses participants et le menu du lieu. La présence expire après quatre heures sans renouvellement.
 7. Essayer la scène verrouillée : le contenu est protégé par les règles du service, pas seulement caché dans l’interface.
 
@@ -48,7 +54,7 @@ Les modifications du carnet sont aussi enregistrées au changement de cible, au 
 Windows 10/11 avec une langue OCR installée est requis. Voir [le protocole OCR](docs/OCR.md).
 
 1. Jouer en **fenêtré sans bordure**.
-2. Cibler un personnage, puis ouvrir **Paramètres → Configurer la zone à la souris**.
+2. Cibler un personnage, puis ouvrir **Options → Paramètres… → Configurer la zone à la souris**.
 3. Déplacer le cadre transparent sur le nom de la cible, ajuster ses bords ou ses coins, puis **Valider**. **Annuler** conserve le réglage précédent ; **Recentrer** permet de retrouver le cadre.
 4. Utiliser **Ctrl+Alt+F**, confirmer/corriger le nom reconnu, puis consulter la fiche.
 5. **Ctrl+Alt+O** affiche ou masque la fenêtre.

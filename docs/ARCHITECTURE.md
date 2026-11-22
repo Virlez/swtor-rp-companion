@@ -6,6 +6,7 @@
 - `api.rs` : API HTTP `axum`, authentification Bearer et taille des requêtes limitée.
 - `discord.rs` : vérification des signatures et commandes/formulaires Discord.
 - `desktop.rs` : interface native `egui/eframe`, appels réseau hors thread graphique. Le mode démo utilise les mêmes règles métier directement sur une base locale.
+- `theme.rs` : palette, composants visuels et opacité des surfaces. Préférence locale compatible avec les anciens réglages. La transparence n’ajoute ni capture d’écran permanente, ni effet de flou, ni dépendance.
 - `ocr.rs` : capture GDI en mémoire, OCR WinRT et raccourcis globaux Windows. Libération des handles par RAII. Pas de capture persistante.
 - `calibration.rs` : cadre transparent de réglage, déplacement/redimensionnement natifs et conversion en pixels physiques. La saisie de coordonnées est un recours avancé. Le brouillon n’est enregistré qu’après validation.
 
