@@ -11,3 +11,5 @@ pub mod notebook;
 #[cfg(feature = "desktop")]
 pub mod ocr;
 pub mod store;
+#[cfg(feature = "desktop")]
+pub mod theme;

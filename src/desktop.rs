@@ -1,4 +1,4 @@
-use crate::{model::*, notebook::Notebook, store::Store};
+use crate::{model::*, notebook::Notebook, store::Store, theme};
 use anyhow::{ensure, Context, Result};
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,8 @@ struct Config {
     user: Identity,
     characters: Vec<Character>,
     rect: Option<[i32; 4]>,
+    #[serde(default)]
+    appearance: theme::Appearance,
 }
 #[derive(Clone)]
 struct Client {
@@ -187,25 +189,8 @@ impl App {
         };
         let book = Notebook::new(dir.join("private.sqlite"))?;
         let (tx, rx) = mpsc::channel();
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(15, 23, 33);
-        visuals.window_fill = Color32::from_rgb(23, 34, 47);
-        visuals.selection.bg_fill = Color32::from_rgb(58, 78, 98);
-        visuals.override_text_color = Some(Color32::from_rgb(226, 233, 241));
-        cc.egui_ctx.set_visuals(visuals);
-        let mut style = (*cc.egui_ctx.style()).clone();
-        style
-            .text_styles
-            .insert(egui::TextStyle::Body, egui::FontId::proportional(15.));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Button, egui::FontId::proportional(14.));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Small, egui::FontId::proportional(12.));
-        style.spacing.item_spacing = egui::vec2(10., 10.);
-        style.spacing.button_padding = egui::vec2(12., 7.);
-        cc.egui_ctx.set_style(style);
+        config.appearance.normalize();
+        theme::apply(&cc.egui_ctx, config.appearance);
         let rect_text = config
             .rect
             .map(|r| r.map(|v| v.to_string()).join(", "))
@@ -376,6 +361,7 @@ impl App {
                     url,
                     token: self.client.token.clone(),
                     rect: self.config.rect,
+                    appearance: self.config.appearance,
                     ..Default::default()
                 };
                 self.target = None;
@@ -734,6 +720,10 @@ impl App {
                 self.work(ctx,Job::Login(url),move||c.call("POST","/auth/redeem",json!({"code":code})));
             }
             ui.separator();
+            ui.strong("Apparence de l’overlay");
+            self.opacity_control(ui, ctx);
+            ui.small("Le fond laisse voir le jeu. Le texte et les champs restent lisibles.");
+            ui.separator();
             ui.strong("Zone OCR · nom de la cible");
             ui.label("Place un cadre directement sur le nom en jeu, puis ajuste-le à la souris.");
             let label=if self.config.rect.is_some(){"Déplacer / redimensionner la zone"}else{"Configurer la zone à la souris"};
@@ -766,6 +756,22 @@ impl App {
         });
         if !open {
             self.settings = false;
+        }
+    }
+
+    fn opacity_control(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let response = ui.add(
+            egui::Slider::new(&mut self.config.appearance.opacity_percent, 45..=100)
+                .text("Opacité du fond")
+                .suffix(" %"),
+        );
+        if response.changed() {
+            theme::apply(ctx, self.config.appearance);
+        }
+        if response.drag_stopped() || (response.changed() && !response.dragged()) {
+            if let Err(e) = self.persist() {
+                self.status = format!("Impossible d’enregistrer l’apparence : {e}");
+            }
         }
     }
 
