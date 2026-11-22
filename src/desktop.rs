@@ -759,6 +759,233 @@ impl App {
         }
     }
 
+    fn titlebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            let brand = ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(28., 28.), egui::Sense::hover());
+                ui.painter().circle_stroke(
+                    rect.center(),
+                    10.,
+                    egui::Stroke::new(1.5_f32, theme::GOLD),
+                );
+                ui.painter().circle_filled(rect.center(), 3., theme::TEAL);
+                ui.painter().line_segment(
+                    [rect.left_center(), rect.right_center()],
+                    egui::Stroke::new(1_f32, theme::GOLD),
+                );
+                ui.label(RichText::new("NEXUS").size(23.).strong().color(theme::TEXT));
+                if !self.compact {
+                    theme::caption(ui, "COMPAGNON RP");
+                }
+            });
+            if brand.response.interact(egui::Sense::drag()).drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::new(RichText::new("×").size(23.)).frame(false))
+                    .on_hover_text("Fermer Nexus")
+                    .clicked()
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if ui
+                    .add(egui::Button::new("—").frame(false))
+                    .on_hover_text("Réduire la fenêtre")
+                    .clicked()
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                if self.client.demo.is_some() {
+                    theme::badge(ui, "DÉMO", theme::TEAL);
+                }
+            });
+        });
+    }
+
+    fn navigation(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal_wrapped(|ui| {
+            let own = self.own();
+            let previous = self.config.active.clone();
+            let mut selected = previous.clone();
+            theme::caption(ui, "JE JOUE");
+            egui::ComboBox::from_id_salt("active")
+                .width(if self.compact { 150. } else { 210. })
+                .selected_text(
+                    own.iter()
+                        .find(|c| c.id == previous)
+                        .map(|c| c.name.as_str())
+                        .unwrap_or("Choisir mon personnage"),
+                )
+                .show_ui(ui, |ui| {
+                    for c in own {
+                        ui.selectable_value(&mut selected, c.id, &c.name);
+                    }
+                });
+            if selected != previous && self.save_note() {
+                self.config.active = selected;
+                if let Err(e) = self.load_note().and_then(|_| self.persist()) {
+                    self.status = e.to_string();
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.menu_button("Options", |ui| {
+                    ui.set_min_width(270.);
+                    self.opacity_control(ui, ctx);
+                    ui.separator();
+                    if ui
+                        .checkbox(&mut self.always_on_top, "Toujours au-dessus du jeu")
+                        .changed()
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                            if self.always_on_top {
+                                egui::WindowLevel::AlwaysOnTop
+                            } else {
+                                egui::WindowLevel::Normal
+                            },
+                        ));
+                    }
+                    if ui.checkbox(&mut self.compact, "Format compact").changed() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(if self.compact {
+                            egui::vec2(720., 640.)
+                        } else {
+                            egui::vec2(1080., 760.)
+                        }));
+                    }
+                    if ui.button("Connexion Discord et zone OCR").clicked() {
+                        self.settings = true;
+                        ui.close_menu();
+                    }
+                });
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Actualiser").frame(false))
+                    .clicked()
+                {
+                    self.refresh(ctx);
+                }
+            });
+        });
+        ui.add_space(4.);
+        ui.horizontal(|ui| {
+            for (tab, label) in [(0, "Personnages"), (1, "Scènes RP"), (2, "Lieux & menus")] {
+                let active = self.tab == tab;
+                let button = egui::Button::new(RichText::new(label).color(if active {
+                    theme::GOLD
+                } else {
+                    theme::MUTED
+                }))
+                .fill(if active {
+                    theme::GOLD.gamma_multiply(0.10)
+                } else {
+                    Color32::TRANSPARENT
+                })
+                .stroke(egui::Stroke::new(
+                    1_f32,
+                    if active {
+                        theme::GOLD.gamma_multiply(0.3)
+                    } else {
+                        Color32::TRANSPARENT
+                    },
+                ));
+                if ui.add(button).clicked() {
+                    self.tab = tab;
+                }
+            }
+        });
+    }
+
+    fn shell_ui(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.inner_margin(8))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(self.config.appearance.background())
+                    .corner_radius(16)
+                    .stroke(egui::Stroke::new(1_f32, theme::LINE))
+                    .inner_margin(18)
+                    .show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        self.titlebar(ui, ctx);
+                        ui.add_space(6.);
+                        self.navigation(ui, ctx);
+                        ui.add_space(4.);
+                        ui.separator();
+                        let size = egui::vec2(
+                            ui.available_width(),
+                            (ui.available_height() - 38.).max(100.),
+                        );
+                        ui.allocate_ui_with_layout(
+                            size,
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                                match self.tab {
+                                    0 => self.profile_ui(ui, ctx),
+                                    1 => {
+                                        egui::ScrollArea::vertical()
+                                            .show(ui, |ui| self.scenes_ui(ui, ctx));
+                                    }
+                                    _ => {
+                                        egui::ScrollArea::vertical()
+                                            .show(ui, |ui| self.places_ui(ui));
+                                    }
+                                }
+                            },
+                        );
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if self.busy {
+                                ui.spinner();
+                            } else {
+                                let (r, _) = ui
+                                    .allocate_exact_size(egui::vec2(6., 6.), egui::Sense::hover());
+                                ui.painter().circle_filled(r.center(), 3., theme::TEAL);
+                            }
+                            let shortcut_width = if self.compact { 0. } else { 260. };
+                            ui.add_sized(
+                                [(ui.available_width() - shortcut_width).max(60.), 18.],
+                                egui::Label::new(
+                                    RichText::new(&self.status).size(11.).color(theme::MUTED),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&self.status);
+                            if !self.compact {
+                                ui.label(
+                                    RichText::new("Ctrl+Alt+F  cible   /   Ctrl+Alt+O  masquer")
+                                        .size(10.)
+                                        .color(theme::MUTED),
+                                );
+                            }
+                        });
+                    });
+                let corner = ui.max_rect().right_bottom() - egui::vec2(2., 2.);
+                let grip = egui::Rect::from_min_max(corner - egui::vec2(14., 14.), corner);
+                let response =
+                    ui.interact(grip, ui.id().with("resize-overlay"), egui::Sense::drag());
+                if response.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                }
+                if ctx.input(|i| {
+                    i.pointer.button_pressed(egui::PointerButton::Primary)
+                        && i.pointer.interact_pos().is_some_and(|p| grip.contains(p))
+                }) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(
+                        egui::ResizeDirection::SouthEast,
+                    ));
+                }
+                for offset in [4., 9.] {
+                    ui.painter().line_segment(
+                        [
+                            corner - egui::vec2(offset, 0.),
+                            corner - egui::vec2(0., offset),
+                        ],
+                        egui::Stroke::new(1_f32, theme::MUTED),
+                    );
+                }
+            });
+    }
+
     fn opacity_control(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let response = ui.add(
             egui::Slider::new(&mut self.config.appearance.opacity_percent, 45..=100)
@@ -815,6 +1042,9 @@ impl eframe::App for App {
                 1 if self.calibration.is_none() => self.scan(ctx),
                 2 if self.calibration.is_none() => {
                     self.hidden = !self.hidden;
+                    if !self.hidden {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(!self.hidden));
                 }
                 99 => {
@@ -832,84 +1062,7 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested()) && !self.save_note() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
-        egui::TopBottomPanel::top("header").show(ctx, |ui| {
-            ui.add_space(10.);
-            ui.horizontal(|ui| {
-                ui.heading(
-                    RichText::new("NEXUS")
-                        .color(Color32::from_rgb(237, 191, 120))
-                        .size(28.),
-                );
-                ui.weak("COMPAGNON RP · PROTOTYPE RUST");
-                if self.client.demo.is_some() {
-                    ui.colored_label(Color32::LIGHT_BLUE, "DÉMO LOCALE");
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                let old = self.config.active.clone();
-                let own = self.own();
-                let mut selected = old.clone();
-                egui::ComboBox::from_id_salt("active")
-                    .selected_text(
-                        own.iter()
-                            .find(|c| c.id == old)
-                            .map(|c| c.name.as_str())
-                            .unwrap_or("Mon personnage actif"),
-                    )
-                    .show_ui(ui, |ui| {
-                        for c in own {
-                            ui.selectable_value(&mut selected, c.id, &c.name);
-                        }
-                    });
-                if selected != old && self.save_note() {
-                    self.config.active = selected;
-                    if let Err(e) = self.load_note().and_then(|_| self.persist()) {
-                        self.status = e.to_string();
-                    }
-                }
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Actualiser"))
-                    .clicked()
-                {
-                    self.refresh(ctx);
-                }
-                if ui.button("Paramètres").clicked() {
-                    self.settings = true;
-                }
-                if ui.checkbox(&mut self.always_on_top, "Au-dessus").changed() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-                        if self.always_on_top {
-                            egui::WindowLevel::AlwaysOnTop
-                        } else {
-                            egui::WindowLevel::Normal
-                        },
-                    ));
-                }
-                if ui.checkbox(&mut self.compact, "Compact").changed() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(if self.compact {
-                        egui::vec2(700., 620.)
-                    } else {
-                        egui::vec2(1080., 760.)
-                    }));
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, 0, "Personnages & carnet");
-                ui.selectable_value(&mut self.tab, 1, "Scènes RP");
-                ui.selectable_value(&mut self.tab, 2, "Lieux & menus");
-            });
-            ui.add_space(5.);
-        });
-        egui::TopBottomPanel::bottom("status").show(ctx,|ui|{ui.horizontal_wrapped(|ui|{if self.busy{ui.spinner();}ui.label(&self.status);});ui.small("Ctrl+Alt+F : lire la cible · Ctrl+Alt+O : afficher / masquer · Carnets strictement locaux");});
-        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
-            0 => self.profile_ui(ui, ctx),
-            1 => {
-                egui::ScrollArea::vertical().show(ui, |ui| self.scenes_ui(ui, ctx));
-            }
-            _ => {
-                egui::ScrollArea::vertical().show(ui, |ui| self.places_ui(ui));
-            }
-        });
+        self.shell_ui(ctx);
         self.editor_ui(ctx);
         self.settings_ui(ctx);
         if let Some(mut name) = self.ocr_name.take() {
