@@ -722,30 +722,83 @@ impl App {
     }
 
     fn scenes_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if ui.button("+ Créer une scène").clicked() {
-            self.editor = Some(Editor::Scene(Scene::default()));
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.heading("Scènes RP");
+                ui.label(
+                    RichText::new("Retrouve une scène et déclare la présence de ton personnage.")
+                        .size(12.)
+                        .color(theme::MUTED),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("+ Créer une scène").clicked() {
+                    self.editor = Some(Editor::Scene(Scene::default()));
+                }
+            });
+        });
+        ui.add_space(8.);
+        if self.scenes.is_empty() {
+            theme::card().show(ui, |ui| {
+                ui.label("Aucune scène pour le moment.");
+                ui.weak("Crée la première scène de la communauté.");
+            });
         }
         for scene in self.scenes.clone() {
-            if ui
-                .selectable_label(
-                    self.scene.as_ref().is_some_and(|s| s.id == scene.id),
-                    format!(
-                        "{} {}{}",
-                        if scene.private {
-                            "[Privée]"
-                        } else {
-                            "[Publique]"
-                        },
-                        scene.title,
-                        if scene.locked {
-                            " · invitation requise"
-                        } else {
-                            ""
-                        }
-                    ),
-                )
-                .clicked()
-            {
+            let selected = self.scene.as_ref().is_some_and(|s| s.id == scene.id);
+            let mut open = false;
+            let row = theme::card()
+                .inner_margin(14)
+                .stroke(egui::Stroke::new(
+                    1_f32,
+                    if selected {
+                        theme::TEAL.gamma_multiply(0.45)
+                    } else {
+                        theme::LINE
+                    },
+                ))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        theme::avatar(
+                            ui,
+                            &scene.title,
+                            if scene.locked {
+                                theme::MUTED
+                            } else {
+                                theme::TEAL
+                            },
+                            38.,
+                        );
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&scene.title).size(16.).strong());
+                            ui.label(
+                                RichText::new(if scene.locked {
+                                    "Sur invitation · accès réservé"
+                                } else if scene.private {
+                                    "Scène privée · accès autorisé"
+                                } else {
+                                    "Scène publique · ouverte à la communauté"
+                                })
+                                .size(12.)
+                                .color(theme::MUTED),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            open = ui
+                                .add_enabled(
+                                    !scene.locked && !self.busy,
+                                    egui::Button::new(if selected {
+                                        "Actualiser"
+                                    } else {
+                                        "Ouvrir"
+                                    }),
+                                )
+                                .clicked();
+                        });
+                    });
+                });
+            if row.response.interact(egui::Sense::click()).clicked() || open {
                 if scene.locked {
                     self.scene = None;
                     self.status = "Demande une invitation à l’organisateur.".into();
@@ -757,83 +810,141 @@ impl App {
                 }
             }
         }
-        ui.separator();
         if let Some(s) = self.scene.clone() {
-            ui.heading(&s.title);
-            ui.label(&s.description);
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Rejoindre / renouveler · 4 h").clicked() {
-                    self.mutate(
-                        ctx,
-                        "POST",
-                        format!("/scenes/{}/join", s.id),
-                        json!({"character_id":self.config.active}),
+            ui.add_space(8.);
+            theme::card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.heading(&s.title);
+                    theme::badge(
+                        ui,
+                        if s.private { "PRIVÉE" } else { "PUBLIQUE" },
+                        theme::TEAL,
                     );
-                    self.scene = None;
+                });
+                if !s.description.is_empty() {
+                    ui.label(&s.description);
                 }
-                if ui.button("Quitter").clicked() {
-                    self.mutate(
-                        ctx,
-                        "POST",
-                        "/presence/leave".into(),
-                        json!({"character_id":self.config.active}),
-                    );
-                    self.scene = None;
-                }
-                if s.owner == self.config.user.id && ui.button("Inviter un membre").clicked() {
-                    self.editor = Some(Editor::Invite(s.id.clone(), String::new()));
-                }
-            });
-            ui.label("Participants déclarés");
-            for c in &s.participants {
-                if ui.link(&c.name).clicked() {
-                    let public = self
-                        .config
-                        .characters
-                        .iter()
-                        .find(|p| p.id == c.id)
-                        .cloned()
-                        .unwrap_or(c.clone());
-                    self.select(public);
-                    self.tab = 0;
-                }
-            }
-            if s.participants.is_empty() {
-                ui.weak("Aucun participant déclaré.");
-            }
-            if let Some(p) = self
-                .places
-                .iter()
-                .find(|p| Some(&p.id) == s.place_id.as_ref())
-                .cloned()
-            {
-                ui.separator();
-                ui.heading(&p.name);
-                ui.label(&p.description);
-                ui.label(RichText::new("MENU / INFORMATIONS RP").strong());
-                ui.label(&p.menu);
-            }
-        }
-    }
-    fn places_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label("Annuaire communautaire · sélection manuelle du lieu");
-        if self.config.user.moderator && ui.button("+ Créer un lieu").clicked() {
-            self.editor = Some(Editor::Place(Place::default()));
-        }
-        for p in self.places.clone() {
-            egui::CollapsingHeader::new(&p.name)
-                .id_salt(&p.id)
-                .show(ui, |ui| {
-                    ui.label(&p.description);
-                    ui.separator();
-                    ui.strong("MENU / INFORMATIONS");
-                    ui.label(&p.menu);
-                    if p.can_edit && ui.button("Modifier ce lieu").clicked() {
-                        self.editor = Some(Editor::Place(p.clone()));
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.config.active.is_empty() && !self.busy,
+                            egui::Button::new(
+                                RichText::new("Rejoindre / renouveler · 4 h").color(theme::TEAL),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.mutate(
+                            ctx,
+                            "POST",
+                            format!("/scenes/{}/join", s.id),
+                            json!({"character_id":self.config.active}),
+                        );
+                        self.scene = None;
+                    }
+                    if s.participants.iter().any(|p| p.id == self.config.active)
+                        && ui.button("Quitter la scène").clicked()
+                    {
+                        self.mutate(
+                            ctx,
+                            "POST",
+                            "/presence/leave".into(),
+                            json!({"character_id":self.config.active}),
+                        );
+                        self.scene = None;
+                    }
+                    if s.owner == self.config.user.id && ui.button("Inviter un membre").clicked() {
+                        self.editor = Some(Editor::Invite(s.id.clone(), String::new()));
                     }
                 });
+                ui.add_space(6.);
+                theme::caption(ui, "PARTICIPANTS DÉCLARÉS");
+                ui.horizontal_wrapped(|ui| {
+                    for character in &s.participants {
+                        if ui.button(&character.name).clicked() {
+                            let public = self
+                                .config
+                                .characters
+                                .iter()
+                                .find(|p| p.id == character.id)
+                                .cloned()
+                                .unwrap_or(character.clone());
+                            self.select(public);
+                            self.tab = 0;
+                        }
+                    }
+                });
+                if s.participants.is_empty() {
+                    ui.label(
+                        RichText::new("Personne n’a encore déclaré sa présence.")
+                            .color(theme::MUTED),
+                    );
+                }
+                if let Some(p) = self
+                    .places
+                    .iter()
+                    .find(|p| Some(&p.id) == s.place_id.as_ref())
+                    .cloned()
+                {
+                    ui.separator();
+                    theme::caption(ui, "LE LIEU DE LA SCÈNE");
+                    ui.label(RichText::new(&p.name).size(19.).color(theme::GOLD));
+                    ui.label(&p.description);
+                    ui.add_space(8.);
+                    theme::caption(ui, "MENU & INFORMATIONS RP");
+                    ui.label(&p.menu);
+                }
+            });
         }
     }
+
+    fn places_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.heading("Lieux & menus");
+                ui.label(
+                    RichText::new("Les adresses et les cartes de la communauté.")
+                        .size(12.)
+                        .color(theme::MUTED),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.config.user.moderator && ui.button("+ Créer un lieu").clicked() {
+                    self.editor = Some(Editor::Place(Place::default()));
+                }
+            });
+        });
+        ui.add_space(8.);
+        if self.places.is_empty() {
+            theme::card().show(ui, |ui| {
+                ui.label("L’annuaire des lieux est encore vide.");
+                ui.weak("La modération peut créer un lieu et désigner ses responsables.");
+            });
+        }
+        for p in self.places.clone() {
+            theme::card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                egui::CollapsingHeader::new(RichText::new(&p.name).size(18.).color(theme::GOLD))
+                    .id_salt(&p.id)
+                    .default_open(self.places.len() == 1)
+                    .show(ui, |ui| {
+                        ui.add_space(6.);
+                        ui.label(&p.description);
+                        ui.add_space(12.);
+                        theme::caption(ui, "MENU & INFORMATIONS RP");
+                        ui.label(&p.menu);
+                        if p.can_edit {
+                            ui.separator();
+                            if ui.button("Modifier le lieu et sa carte").clicked() {
+                                self.editor = Some(Editor::Place(p.clone()));
+                            }
+                        }
+                    });
+            });
+        }
+    }
+
     fn editor_ui(&mut self, ctx: &egui::Context) {
         let Some(mut editor) = self.editor.take() else {
             return;
