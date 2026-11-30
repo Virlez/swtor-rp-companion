@@ -392,11 +392,22 @@ impl Store {
         Ok(())
     }
     pub fn demo(&self) -> Result<()> {
+        self.prepare_demo(true)
+    }
+    pub(crate) fn prepare_demo(&self, include_examples: bool) -> Result<()> {
         self.identity(&Identity {
             id: "demo".into(),
-            name: "Explorateur démo".into(),
+            name: if include_examples {
+                "Explorateur démo"
+            } else {
+                "Profil local"
+            }
+            .into(),
             moderator: true,
         })?;
+        if !include_examples {
+            return Ok(());
+        }
         self.identity(&Identity {
             id: "other".into(),
             name: "Autre membre".into(),

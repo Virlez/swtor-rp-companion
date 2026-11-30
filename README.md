@@ -18,9 +18,9 @@ Le mode démo fournit deux personnages jouables, une fiche tierce, un lieu ficti
 
 ![Aperçu de la démo native](docs/preview.png)
 
-L’overlay utilise des panneaux translucides et une fenêtre sans bordure. **Options → Opacité du fond** règle le fond de 45 à 100 % (78 % par défaut), sans estomper le texte. Le réglage est conservé sur ce PC. Les menus et formulaires restent plus opaques ; augmenter le fond si le décor du jeu est très clair.
+L’overlay utilise une fenêtre sans bordure. Dans **Options**, l’opacité se règle de 45 à 100 % (78 % par défaut). Sous Windows, **Transparence Windows** est activée par défaut et applique le réglage à toute la fenêtre, texte compris. Désactive-la pour régler uniquement le fond si ton pilote graphique gère cette transparence. Les réglages sont conservés sur ce PC.
 
-Déplacer la fenêtre en glissant le titre **NEXUS**, et la redimensionner par la poignée en bas à droite. **Options → Format compact** réduit son encombrement. Les cartes disposent de leur propre défilement aux petites tailles.
+Déplace la fenêtre principale ou la mini-barre en glissant la zone du titre, à gauche des boutons. Nexus mémorise les deux positions séparément, y compris après fermeture. Redimensionne la fenêtre principale par la poignée en bas à droite. Clique sur **—** pour passer en mini-barre. **Lire la cible** rouvre la fenêtre après la capture, **Carnet** l’ouvre sur les fiches privées et **Ouvrir** rétablit l’écran en cours. **Options → Format compact** conserve l’interface complète dans une fenêtre plus petite.
 
 ![Format compact et menu d’opacité, capture hors jeu](docs/preview-compact.png)
 
@@ -57,11 +57,13 @@ Windows 10/11 avec une langue OCR installée est requis. Voir [le protocole OCR]
 2. Cibler un personnage, puis ouvrir **Options → Paramètres… → Configurer la zone à la souris**.
 3. Déplacer le cadre transparent sur le nom de la cible, ajuster ses bords ou ses coins, puis **Valider**. **Annuler** conserve le réglage précédent ; **Recentrer** permet de retrouver le cadre.
 4. Utiliser **Ctrl+Alt+F**, confirmer/corriger le nom reconnu, puis consulter la fiche.
-5. **Ctrl+Alt+O** affiche ou masque la fenêtre.
+5. **Ctrl+Alt+O** ouvre l’interface principale depuis la mini-barre ou si Nexus est masqué. Appuie de nouveau pour masquer la fenêtre principale.
+
+Pour définir le personnage que tu joues, ouvre **Mon personnage…** près du sélecteur **Je joue**. Saisis son nom et son serveur, ou clique sur **Lire mon nom en jeu** et règle le cadre sur ton propre nom. Vérifie le nom et le serveur, puis clique sur **Jouer ce personnage**. Une fiche communautaire qui t’appartient peut être sélectionnée ainsi. Un nouveau personnage reste sur ce PC et dispose de son propre carnet. Les présences en scène utilisent un personnage communautaire.
 
 L’OCR reste local, sans image envoyée au serveur. Il utilise le moteur de Windows ; aucun modèle supplémentaire n’est téléchargé. La capture est ponctuelle et ne lit ni mémoire du jeu ni paquets réseau. Le nom doit correspondre exactement après normalisation Unicode et de casse, sur le serveur du personnage actif. Les accents ne sont pas supprimés.
 
-**Limites :** une seule zone OCR active (nom de cible), pas de reconnaissance des noms flottants, pas de reconnaissance automatique des lieux, pas de garantie en plein écran exclusif. La fenêtre n’est pas transparente aux clics : utiliser le raccourci pour la masquer. Le cadre de réglage disparaît après validation/annulation. La capture/OCR, les raccourcis et le réglage sur écrans de DPI différents doivent encore être validés sous Windows avec SWTOR. Aucun chiffre d’impact FPS/RAM n’est promis.
+**Limites :** les deux zones OCR, cible et personnage joué, sont lues à la demande. Pas de reconnaissance des noms flottants, pas de reconnaissance automatique des lieux, pas de garantie en plein écran exclusif. La fenêtre n’est pas transparente aux clics : utiliser le raccourci pour la masquer. Le cadre de réglage disparaît après validation/annulation. La capture/OCR, les raccourcis et le réglage sur écrans de DPI différents doivent encore être validés sous Windows avec SWTOR. Aucun chiffre d’impact FPS/RAM n’est promis.
 
 ## Service communautaire et Discord
 

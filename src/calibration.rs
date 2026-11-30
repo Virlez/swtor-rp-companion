@@ -100,11 +100,12 @@ pub struct Calibration {
     placement: Option<PixelRect>,
     placement_attempts: u8,
     position_known: bool,
+    player: bool,
     pub error: String,
 }
 
 impl Calibration {
-    pub fn begin(ctx: &egui::Context, saved: Option<[i32; 4]>) -> Self {
+    pub fn begin(ctx: &egui::Context, saved: Option<[i32; 4]>, player: bool) -> Self {
         let scale = ctx.pixels_per_point();
         let (root_position, root_size, centre) = ctx.input(|i| {
             let v = i.viewport();
@@ -145,6 +146,7 @@ impl Calibration {
             placement: Some(initial),
             placement_attempts: 0,
             position_known: false,
+            player,
             error: String::new(),
         }
     }
@@ -159,7 +161,11 @@ impl Calibration {
         ctx.request_repaint();
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) -> Action {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        drag_panel: impl FnOnce(&egui::Ui, Rect),
+    ) -> Action {
         let mut save = false;
         let mut cancel =
             ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape));
@@ -167,11 +173,12 @@ impl Calibration {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         egui::CentralPanel::default().show(ctx,|ui|{
-            let title=ui.heading("Régler la zone OCR").interact(egui::Sense::drag()).on_hover_text("Glisser le titre pour déplacer ce panneau");
-            if title.drag_started(){ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);}
-            ui.label("Nom du personnage ciblé");
+            let title = ui.add(egui::Label::new(egui::RichText::new("Régler la zone OCR").heading()).selectable(false))
+                .on_hover_text("Glisser le titre pour déplacer ce panneau");
+            drag_panel(ui, Rect::from_min_max(title.rect.min, Pos2::new(ui.max_rect().right(), title.rect.bottom())));
+            ui.label(if self.player { "Nom de ton personnage" } else { "Nom du personnage ciblé" });
             ui.separator();
-            ui.label("1. Affiche SWTOR avec une cible sélectionnée.");
+            ui.label(if self.player { "1. Affiche ton propre nom dans l’interface de SWTOR." } else { "1. Affiche SWTOR avec une cible sélectionnée." });
             ui.label("2. Glisse le centre du cadre doré sur son nom.");
             ui.label("3. Tire un bord ou un coin pour ajuster la zone.");
             ui.weak("Encadre uniquement le nom, sans le titre ni la guilde.");

@@ -15,7 +15,9 @@ Pendant le réglage, le cadre intercepte les clics pour être manipulé ; il dis
 
 ![Capture réelle du panneau et du cadre de réglage, hors jeu](ocr-setup.png)
 
-La zone de lecture du nom de cible est la seule zone OCR active dans ce prototype. Elle peut mesurer jusqu’à 2000 × 600 pixels physiques. Sous Windows, les coordonnées sont lues directement sur la zone cliente de la fenêtre pour tenir compte du DPI et des écrans à coordonnées négatives. Réajuster le cadre après un changement de résolution, de mise à l’échelle ou de disposition de l’interface. Le comportement sur plusieurs écrans de DPI différents reste à confirmer avec SWTOR.
+Pour le personnage joué, ouvrir **Mon personnage… → Lire mon nom en jeu** et régler un deuxième cadre sur son propre nom dans SWTOR. Après validation, relancer la lecture, vérifier le nom et le serveur et cliquer sur **Jouer ce personnage**. Le même formulaire accepte la saisie manuelle. Les deux zones sont mémorisées séparément et le raccourci **Ctrl+Alt+F** continue de lire la cible.
+
+Chaque zone peut mesurer jusqu’à 2000 × 600 pixels physiques. Sous Windows, les coordonnées sont lues directement sur la zone cliente de la fenêtre pour tenir compte du DPI et des écrans à coordonnées négatives. Réajuster les cadres après un changement de résolution, de mise à l’échelle ou de disposition de l’interface. Le comportement sur plusieurs écrans de DPI différents reste à confirmer avec SWTOR.
 
 L’application ne connaît pas l’identité de la fenêtre au premier plan : le raccourci capture le rectangle configuré de l’écran courant, quel que soit son contenu. Déclencher la capture uniquement quand SWTOR est visible. Aucun pixel capturé n’est envoyé au service ou enregistré dans un fichier.
 

@@ -6,8 +6,21 @@ use serde_json::{json, Value};
 use std::{
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender},
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+const OVERLAY_RADIUS: u8 = 16;
+const MIN_WINDOW_SIZE: egui::Vec2 = egui::vec2(650., 520.);
+const MINI_BAR_SIZE: egui::Vec2 = egui::vec2(510., 54.);
+
+type WindowPosition = [i32; 2];
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct WindowPositions {
+    main: Option<WindowPosition>,
+    mini: Option<WindowPosition>,
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Config {
@@ -18,7 +31,15 @@ struct Config {
     characters: Vec<Character>,
     rect: Option<[i32; 4]>,
     #[serde(default)]
+    player_rect: Option<[i32; 4]>,
+    #[serde(default)]
+    local_characters: Vec<Character>,
+    #[serde(default)]
+    demo_without_examples: bool,
+    #[serde(default)]
     appearance: theme::Appearance,
+    #[serde(default)]
+    window_positions: WindowPositions,
 }
 #[derive(Clone)]
 struct Client {
@@ -118,7 +139,28 @@ enum Job {
     Mutation,
     Scene,
     Login(String),
-    Ocr,
+    Ocr(OcrSubject),
+}
+
+#[derive(Clone, Copy)]
+enum OcrSubject {
+    Target,
+    Player,
+}
+
+impl OcrSubject {
+    fn rect(self, config: &mut Config) -> &mut Option<[i32; 4]> {
+        match self {
+            Self::Target => &mut config.rect,
+            Self::Player => &mut config.player_rect,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PlayerForm {
+    name: String,
+    server: String,
 }
 #[derive(Clone)]
 enum Editor {
@@ -127,6 +169,228 @@ enum Editor {
     Place(Place),
     Scene(Scene),
     Invite(String, String),
+}
+
+#[derive(Clone, Copy)]
+struct OverlayWindow {
+    #[cfg(windows)]
+    hwnd: std::num::NonZeroIsize,
+}
+
+impl OverlayWindow {
+    fn new(_cc: &eframe::CreationContext<'_>) -> Result<Self> {
+        #[cfg(windows)]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let RawWindowHandle::Win32(window) = _cc.window_handle()?.as_raw() else {
+                anyhow::bail!("Fenêtre Windows de l’overlay introuvable");
+            };
+            Ok(Self { hwnd: window.hwnd })
+        }
+        #[cfg(not(windows))]
+        Ok(Self {})
+    }
+
+    fn reveal(self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        {
+            use windows::Win32::{
+                Foundation::HWND,
+                UI::WindowsAndMessaging::{ShowWindowAsync, SW_SHOWNOACTIVATE},
+            };
+            // A hidden window may not paint, so restore it before asking egui to repaint.
+            unsafe {
+                let _ = ShowWindowAsync(HWND(self.hwnd.get() as _), SW_SHOWNOACTIVATE);
+            }
+        }
+        #[cfg(not(windows))]
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.request_repaint();
+    }
+
+    #[cfg(windows)]
+    fn hwnd(self) -> windows::Win32::Foundation::HWND {
+        windows::Win32::Foundation::HWND(self.hwnd.get() as _)
+    }
+
+    #[cfg(windows)]
+    fn outer_rect(self) -> Result<windows::Win32::Foundation::RECT> {
+        use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(self.hwnd(), &mut rect)? };
+        Ok(rect)
+    }
+
+    fn position(self, _ctx: &egui::Context) -> Option<WindowPosition> {
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+            if unsafe { IsIconic(self.hwnd()).as_bool() } {
+                return None;
+            }
+            self.outer_rect().ok().map(|rect| [rect.left, rect.top])
+        }
+        #[cfg(not(windows))]
+        _ctx.input(|i| {
+            i.viewport()
+                .outer_rect
+                .map(|rect| [rect.min.x.round() as i32, rect.min.y.round() as i32])
+        })
+    }
+
+    fn restore_position(self, _ctx: &egui::Context, position: WindowPosition) -> Result<()> {
+        #[cfg(windows)]
+        {
+            use windows::Win32::{
+                Foundation::POINT,
+                Graphics::Gdi::{
+                    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+                },
+            };
+            let rect = self.outer_rect()?;
+            let [x, y] = position;
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+            unsafe { GetMonitorInfoW(monitor, &mut info).ok()? };
+            let area = info.rcWork;
+            // Keep a saved window reachable if its monitor was removed or got smaller.
+            self.move_to([
+                x.min(area.right - (rect.right - rect.left).min(120))
+                    .max(area.left),
+                y.min(area.bottom - (rect.bottom - rect.top).min(48))
+                    .max(area.top),
+            ])?;
+        }
+        #[cfg(not(windows))]
+        _ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+            position[0] as f32,
+            position[1] as f32,
+        )));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn move_to(self, position: WindowPosition) -> Result<bool> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+        };
+        let rect = self.outer_rect()?;
+        if [rect.left, rect.top] == position {
+            return Ok(false);
+        }
+        unsafe {
+            SetWindowPos(
+                self.hwnd(),
+                None,
+                position[0],
+                position[1],
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+            )?;
+        }
+        Ok(true)
+    }
+
+    #[cfg(windows)]
+    fn drag_offset(self, press: egui::Pos2, scale: f32) -> Result<WindowPosition> {
+        use windows::Win32::{Foundation::POINT, Graphics::Gdi::ClientToScreen};
+        let rect = self.outer_rect()?;
+        let mut point = POINT {
+            x: (press.x * scale).round() as i32,
+            y: (press.y * scale).round() as i32,
+        };
+        unsafe { ClientToScreen(self.hwnd(), &mut point).ok()? };
+        Ok([point.x - rect.left, point.y - rect.top])
+    }
+
+    #[cfg(windows)]
+    fn clip_to_client(self, scale: f32, applied: &mut Option<[i32; 5]>) -> Result<()> {
+        use windows::Win32::{
+            Foundation::{HWND, POINT, RECT},
+            Graphics::Gdi::{ClientToScreen, CreateRoundRectRgn, DeleteObject, SetWindowRgn},
+            UI::WindowsAndMessaging::{GetClientRect, GetWindowRect},
+        };
+        let hwnd = HWND(self.hwnd.get() as _);
+        let mut outer = RECT::default();
+        let mut client = RECT::default();
+        let mut origin = POINT::default();
+        unsafe {
+            GetWindowRect(hwnd, &mut outer)?;
+            GetClientRect(hwnd, &mut client)?;
+            ClientToScreen(hwnd, &mut origin).ok()?;
+        }
+        if client.right <= 0 || client.bottom <= 0 {
+            return Ok(());
+        }
+        // Win32 positions the region relative to the outer window, including resize borders.
+        let left = origin.x - outer.left;
+        let top = origin.y - outer.top;
+        let diameter = (2. * f32::from(OVERLAY_RADIUS) * scale).round() as i32;
+        let shape = [
+            left,
+            top,
+            left + client.right,
+            top + client.bottom,
+            diameter,
+        ];
+        if *applied == Some(shape) {
+            return Ok(());
+        }
+        unsafe {
+            let region =
+                CreateRoundRectRgn(shape[0], shape[1], shape[2], shape[3], diameter, diameter);
+            ensure!(
+                !region.is_invalid(),
+                "Impossible de créer le contour de l’overlay"
+            );
+            if SetWindowRgn(hwnd, region, true) == 0 {
+                let _ = DeleteObject(region);
+                anyhow::bail!("Impossible d’appliquer le contour de l’overlay");
+            }
+        }
+        *applied = Some(shape);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn apply_opacity(self, opacity: Option<u8>) -> Result<()> {
+        use windows::Win32::{
+            Foundation::{GetLastError, SetLastError, COLORREF, ERROR_SUCCESS, HWND},
+            UI::WindowsAndMessaging::{
+                GetLayeredWindowAttributes, GetWindowLongW, SetLayeredWindowAttributes,
+                SetWindowLongW, GWL_EXSTYLE, LWA_ALPHA, WS_EX_LAYERED,
+            },
+        };
+        let hwnd = HWND(self.hwnd.get() as _);
+        let layered = WS_EX_LAYERED.0 as i32;
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let style_for_opacity = if opacity.is_some() {
+                style | layered
+            } else {
+                style & !layered
+            };
+            if style != style_for_opacity {
+                SetLastError(ERROR_SUCCESS);
+                if SetWindowLongW(hwnd, GWL_EXSTYLE, style_for_opacity) == 0 {
+                    GetLastError().ok()?;
+                }
+            }
+            if let Some(alpha) = opacity {
+                let mut current = 0;
+                if GetLayeredWindowAttributes(hwnd, None, Some(&mut current), None).is_err()
+                    || current != alpha
+                {
+                    SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub struct App {
@@ -151,13 +415,24 @@ pub struct App {
     code: String,
     service_url: String,
     rect_text: String,
-    calibration: Option<crate::calibration::Calibration>,
+    calibration: Option<(OcrSubject, crate::calibration::Calibration)>,
     editor: Option<Editor>,
     ocr_name: Option<String>,
+    player_form: Option<PlayerForm>,
     always_on_top: bool,
     compact: bool,
+    mini_bar: Option<egui::Vec2>,
+    pending_window_position: Option<WindowPosition>,
+    save_window_position_at: Option<Instant>,
+    #[cfg(windows)]
+    drag_offset: Option<WindowPosition>,
     hidden: bool,
     initialize_window: bool,
+    window: OverlayWindow,
+    #[cfg(windows)]
+    window_region: Option<[i32; 5]>,
+    #[cfg(windows)]
+    resume_opacity_at: Option<std::time::Instant>,
     hotkeys: crate::ocr::Hotkeys,
 }
 
@@ -178,7 +453,7 @@ impl App {
         }
         let store = if demo {
             let s = Store::new(dir.join("demo.sqlite"))?;
-            s.demo()?;
+            s.prepare_demo(!config.demo_without_examples)?;
             Some(s)
         } else {
             None
@@ -196,6 +471,9 @@ impl App {
             .rect
             .map(|r| r.map(|v| v.to_string()).join(", "))
             .unwrap_or_default();
+        let window = OverlayWindow::new(cc)?;
+        let pending_window_position = config.window_positions.main;
+        let ctx = cc.egui_ctx.clone();
         let mut this = Self {
             service_url: config.url.clone(),
             dir,
@@ -221,11 +499,22 @@ impl App {
             calibration: None,
             editor: None,
             ocr_name: None,
+            player_form: None,
             always_on_top: true,
             compact: false,
+            mini_bar: None,
+            pending_window_position,
+            save_window_position_at: None,
+            #[cfg(windows)]
+            drag_offset: None,
             hidden: false,
             initialize_window: true,
-            hotkeys: crate::ocr::Hotkeys::new(&cc.egui_ctx),
+            window,
+            #[cfg(windows)]
+            window_region: None,
+            #[cfg(windows)]
+            resume_opacity_at: None,
+            hotkeys: crate::ocr::Hotkeys::new(move || window.reveal(&ctx)),
         };
         if demo || !this.client.token.is_empty() {
             this.refresh(&cc.egui_ctx);
@@ -273,13 +562,17 @@ impl App {
         self.status = "Opération en cours…".into();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
+        let window = self.window;
         std::thread::spawn(move || {
             let result = f().map_err(|e| e.to_string());
-            if matches!(job, Job::Ocr) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            let is_ocr = matches!(job, Job::Ocr(_));
+            if tx.send((job, result)).is_ok() {
+                if is_ocr {
+                    window.reveal(&ctx);
+                } else {
+                    ctx.request_repaint();
+                }
             }
-            let _ = tx.send((job, result));
-            ctx.request_repaint();
         });
     }
     fn refresh(&mut self, ctx: &egui::Context) {
@@ -297,9 +590,13 @@ impl App {
     fn poll(&mut self, ctx: &egui::Context) {
         while let Ok((job, result)) = self.rx.try_recv() {
             self.busy = false;
-            if matches!(job, Job::Ocr) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            if matches!(job, Job::Ocr(_)) {
                 self.hidden = false;
+                // Synchronize egui's visibility after the native wakeup, before resizing.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            }
+            if matches!(job, Job::Ocr(OcrSubject::Target)) {
+                self.expand_window(ctx);
             }
             let result = result.and_then(|v| self.received(ctx, job, v).map_err(|e| e.to_string()));
             if let Err(e) = result {
@@ -314,22 +611,16 @@ impl App {
                 self.config.characters = serde_json::from_value(v["characters"].clone())?;
                 self.scenes = serde_json::from_value(v["scenes"].clone())?;
                 self.places = serde_json::from_value(v["places"].clone())?;
-                if !self
-                    .config
-                    .characters
-                    .iter()
-                    .any(|c| c.id == self.config.active && c.owner == self.config.user.id)
-                {
+                if self.active_character().is_none() {
                     if !self.save_note() {
                         return Ok(());
                     }
-                    self.config.active = self
-                        .config
-                        .characters
-                        .iter()
-                        .find(|c| c.owner == self.config.user.id)
+                    let active = self
+                        .played_characters()
+                        .next()
                         .map(|c| c.id.clone())
                         .unwrap_or_default();
+                    self.config.active = active;
                     self.load_note()?;
                 }
                 if let Some(target) = &self.target {
@@ -362,8 +653,17 @@ impl App {
                 self.config = Config {
                     url,
                     token: self.client.token.clone(),
+                    active: if self.is_local_active() {
+                        self.config.active.clone()
+                    } else {
+                        String::new()
+                    },
                     rect: self.config.rect,
+                    player_rect: self.config.player_rect,
+                    local_characters: std::mem::take(&mut self.config.local_characters),
+                    demo_without_examples: self.config.demo_without_examples,
                     appearance: self.config.appearance,
+                    window_positions: self.config.window_positions,
                     ..Default::default()
                 };
                 self.target = None;
@@ -376,20 +676,32 @@ impl App {
                 self.persist()?;
                 self.refresh(ctx);
             }
-            Job::Ocr => {
-                self.ocr_name = Some(
-                    v.as_array()
-                        .and_then(|a| a.first())
-                        .and_then(Value::as_str)
-                        .context("Aucun texte reconnu ; vérifie la zone OCR")?
-                        .into(),
-                );
-                self.status = "Confirme le nom reconnu avant d’ouvrir la fiche.".into();
+            Job::Ocr(subject) => {
+                let name = v
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                    .context("Aucun texte reconnu ; vérifie la zone OCR")?;
+                match subject {
+                    OcrSubject::Target => {
+                        self.ocr_name = Some(name.into());
+                        self.status = "Confirme le nom reconnu avant d’ouvrir la fiche.".into();
+                    }
+                    OcrSubject::Player => {
+                        if let Some(form) = &mut self.player_form {
+                            form.name = name.into();
+                        }
+                        self.status = "Vérifie le nom et le serveur avant de confirmer.".into();
+                    }
+                }
             }
         }
         Ok(())
     }
     fn observer(&self) -> String {
+        if self.is_local_active() {
+            return self.config.active.clone();
+        }
         format!(
             "{}|{}|{}",
             if self.client.demo.is_some() {
@@ -402,13 +714,15 @@ impl App {
         )
     }
     fn load_note(&mut self) -> Result<()> {
-        if let Some(c) = &self.target {
-            self.note = self.book.get(&self.observer(), &c.server, &c.name)?;
-        } else {
-            self.note = PrivateEntry::default();
-        }
+        self.note = self.read_note()?;
         self.dirty = false;
         Ok(())
+    }
+    fn read_note(&self) -> Result<PrivateEntry> {
+        match &self.target {
+            Some(c) => self.book.get(&self.observer(), &c.server, &c.name),
+            None => Ok(PrivateEntry::default()),
+        }
     }
     fn select(&mut self, c: Character) {
         if self.save_note() {
@@ -418,26 +732,108 @@ impl App {
             }
         }
     }
-    fn own(&self) -> Vec<Character> {
+    fn played_characters(&self) -> impl Iterator<Item = &Character> {
         self.config
             .characters
             .iter()
             .filter(|c| c.owner == self.config.user.id)
-            .cloned()
-            .collect()
+            .chain(&self.config.local_characters)
     }
-    fn scan(&mut self, ctx: &egui::Context) {
+    fn active_character(&self) -> Option<&Character> {
+        self.played_characters()
+            .find(|c| c.id == self.config.active)
+    }
+    fn is_local_active(&self) -> bool {
+        self.config
+            .local_characters
+            .iter()
+            .any(|c| c.id == self.config.active)
+    }
+    fn activate(&mut self, id: String) -> Result<bool> {
+        if id == self.config.active {
+            return Ok(true);
+        }
+        if !self.save_note() {
+            return Ok(false);
+        }
+        let previous = std::mem::replace(&mut self.config.active, id);
+        let result = self.read_note().and_then(|note| {
+            self.persist()?;
+            Ok(note)
+        });
+        match result {
+            Ok(note) => {
+                self.note = note;
+                Ok(true)
+            }
+            Err(error) => {
+                self.config.active = previous;
+                Err(error)
+            }
+        }
+    }
+    fn add_or_activate_player(&mut self, form: &PlayerForm) -> Result<bool> {
+        let name = form.name.trim();
+        let server = form.server.trim();
+        ensure!(
+            !name.is_empty()
+                && name.chars().count() <= 80
+                && !server.is_empty()
+                && server.chars().count() <= 80,
+            "Nom et serveur requis, 80 caractères maximum"
+        );
+        let existing = self
+            .played_characters()
+            .find(|c| key(&c.name) == key(name) && key(&c.server) == key(server))
+            .map(|c| c.id.clone());
+        if let Some(id) = existing {
+            return self.activate(id);
+        }
+        let id = format!("local:{}", uuid::Uuid::new_v4());
+        self.config.local_characters.push(Character {
+            id: id.clone(),
+            name: name.into(),
+            server: server.into(),
+            ..Default::default()
+        });
+        let result = self.activate(id);
+        if !matches!(result, Ok(true)) {
+            self.config.local_characters.pop();
+        }
+        result
+    }
+    fn begin_calibration(&mut self, ctx: &egui::Context, subject: OcrSubject) {
+        if self.busy || !self.save_note() {
+            return;
+        }
+        self.settings = false;
+        self.prepare_viewport_resize(ctx);
+        let saved = *subject.rect(&mut self.config);
+        let setup = crate::calibration::Calibration::begin(
+            ctx,
+            saved,
+            matches!(subject, OcrSubject::Player),
+        );
+        self.calibration = Some((subject, setup));
+    }
+    fn scan(&mut self, ctx: &egui::Context, subject: OcrSubject) {
         if self.calibration.is_some() || self.busy || !self.save_note() {
             return;
         }
-        let Some(rect) = self.config.rect else {
-            self.settings = true;
-            self.status = "Configure le rectangle du nom de cible.".into();
+        let Some(rect) = *subject.rect(&mut self.config) else {
+            match subject {
+                OcrSubject::Target => {
+                    self.expand_window(ctx);
+                    self.settings = true;
+                    self.status = "Configure le rectangle du nom de cible.".into();
+                }
+                OcrSubject::Player => self.begin_calibration(ctx, subject),
+            }
             return;
         };
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         self.hidden = true;
-        self.work(ctx, Job::Ocr, move || {
+        self.work(ctx, Job::Ocr(subject), move || {
             std::thread::sleep(Duration::from_millis(300));
             Ok(serde_json::to_value(crate::ocr::recognize(rect)?)?)
         });
@@ -448,9 +844,7 @@ impl App {
             return;
         }
         let server = self
-            .own()
-            .iter()
-            .find(|c| c.id == self.config.active)
+            .active_character()
             .map(|c| c.server.clone())
             .unwrap_or_default();
         self.editor = Some(Editor::Private(PrivateEntry {
@@ -523,7 +917,7 @@ impl App {
                     .on_hover_text("Reconnaître le nom de la cible · Ctrl+Alt+F")
                     .clicked()
                 {
-                    self.scan(ctx);
+                    self.scan(ctx, OcrSubject::Target);
                 }
             });
         });
@@ -676,7 +1070,7 @@ impl App {
                 ui.heading("Retrouve un personnage");
                 ui.label(RichText::new("Sélectionne une fiche dans l’annuaire ou lis le nom de ta cible en jeu.").color(theme::MUTED));
                 ui.add_space(12.);
-                if ui.button("Lire le nom de ma cible").clicked(){self.scan(ctx);}
+                if ui.button("Lire le nom de ma cible").clicked(){self.scan(ctx, OcrSubject::Target);}
                 ui.add_space(20.);
                 ui.separator();
                 theme::caption(ui,"TON POINT DE VUE RESTE PRIVÉ");
@@ -877,10 +1271,13 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(
-                            !self.config.active.is_empty() && !self.busy,
+                            !self.config.active.is_empty() && !self.is_local_active() && !self.busy,
                             egui::Button::new(
                                 RichText::new("Rejoindre / renouveler · 4 h").color(theme::TEAL),
                             ),
+                        )
+                        .on_disabled_hover_text(
+                            "Choisis un personnage communautaire pour rejoindre une scène.",
                         )
                         .clicked()
                     {
@@ -1099,14 +1496,13 @@ impl App {
             ui.separator();
             ui.strong("Apparence de l’overlay");
             self.opacity_control(ui, ctx);
-            ui.small("Le fond laisse voir le jeu sans estomper le texte. Augmente l’opacité si le décor est très clair.");
+            ui.small("Diminue l’opacité pour voir le jeu derrière l’overlay.");
             ui.separator();
             ui.strong("Zone OCR · nom de la cible");
             ui.label("Place un cadre directement sur le nom en jeu, puis ajuste-le à la souris.");
             let label=if self.config.rect.is_some(){"Déplacer / redimensionner la zone"}else{"Configurer la zone à la souris"};
-            if ui.add_enabled(!self.busy,egui::Button::new(label)).clicked() && self.save_note(){
-                self.settings=false;
-                self.calibration=Some(crate::calibration::Calibration::begin(ctx,self.config.rect));
+            if ui.add_enabled(!self.busy,egui::Button::new(label)).clicked(){
+                self.begin_calibration(ctx, OcrSubject::Target);
             }
             if let Some(rect)=self.config.rect{
                 let rect=crate::calibration::PixelRect(rect);
@@ -1136,6 +1532,259 @@ impl App {
         }
     }
 
+    fn capture_window_position(&mut self, ctx: &egui::Context) {
+        if self.hidden || self.calibration.is_some() || self.pending_window_position.is_some() {
+            return;
+        }
+        let Some(position) = self.window.position(ctx) else {
+            return;
+        };
+        let slot = if self.mini_bar.is_some() {
+            &mut self.config.window_positions.mini
+        } else {
+            &mut self.config.window_positions.main
+        };
+        if *slot != Some(position) {
+            *slot = Some(position);
+            self.save_window_position_at = Some(Instant::now() + Duration::from_millis(300));
+        }
+    }
+
+    fn update_window_position(&mut self, ctx: &egui::Context) {
+        if !self.hidden && self.calibration.is_none() {
+            if let Some(position) = self.pending_window_position.take() {
+                if let Err(error) = self.window.restore_position(ctx, position) {
+                    self.status = format!("Position de la fenêtre indisponible : {error}");
+                }
+                ctx.request_repaint();
+            } else {
+                self.capture_window_position(ctx);
+            }
+        }
+        if let Some(at) = self.save_window_position_at {
+            match at.checked_duration_since(Instant::now()) {
+                Some(remaining) => ctx.request_repaint_after(remaining),
+                None => {
+                    self.save_window_position_at = None;
+                    if let Err(error) = self.persist() {
+                        self.status = format!("Impossible de mémoriser la position : {error}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn drag_area(&mut self, ui: &egui::Ui, area: egui::Rect) {
+        let ctx = ui.ctx();
+        if ui.rect_contains_pointer(area) {
+            ctx.set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        let press = ui.input(|i| {
+            i.events.iter().find_map(|event| match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } => Some(*pos),
+                _ => None,
+            })
+        });
+        let Some(press) = press.filter(|pos| {
+            area.contains(*pos)
+                && ctx
+                    .layer_id_at(*pos)
+                    .is_none_or(|layer| layer == ui.layer_id())
+        }) else {
+            return;
+        };
+        #[cfg(windows)]
+        match self.window.drag_offset(press, ctx.pixels_per_point()) {
+            Ok(offset) => {
+                self.drag_offset = Some(offset);
+                self.update_window_drag(ctx);
+            }
+            Err(error) => self.status = error.to_string(),
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = press;
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+    }
+
+    #[cfg(windows)]
+    fn update_window_drag(&mut self, ctx: &egui::Context) {
+        use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+        let Some([dx, dy]) = self.drag_offset else {
+            return;
+        };
+        let (down, released) =
+            ctx.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
+        if !down || self.hidden {
+            self.drag_offset = None;
+        }
+        if self.hidden || (!down && !released) {
+            return;
+        }
+        let mut cursor = POINT::default();
+        let result = unsafe { GetCursorPos(&mut cursor) }
+            .map_err(anyhow::Error::from)
+            .and_then(|()| self.window.move_to([cursor.x - dx, cursor.y - dy]));
+        match result {
+            Ok(true) => ctx.request_repaint(),
+            Ok(false) => {}
+            Err(error) => {
+                self.drag_offset = None;
+                self.status = error.to_string();
+            }
+        }
+    }
+
+    fn collapse_window(&mut self, ctx: &egui::Context) {
+        if !self.save_note() {
+            return;
+        }
+        self.capture_window_position(ctx);
+        let size = ctx.input(|i| {
+            let viewport = i.viewport();
+            let default = if self.compact {
+                egui::vec2(720., 640.)
+            } else {
+                egui::vec2(1080., 760.)
+            };
+            viewport.inner_rect.map_or(default, |rect| rect.size())
+        });
+        self.mini_bar = Some(size);
+        self.pending_window_position = self.config.window_positions.mini;
+        self.prepare_viewport_resize(ctx);
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(MINI_BAR_SIZE));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(MINI_BAR_SIZE));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
+        ctx.request_repaint();
+    }
+
+    fn expand_window(&mut self, ctx: &egui::Context) {
+        let Some(size) = self.mini_bar else {
+            return;
+        };
+        self.capture_window_position(ctx);
+        self.mini_bar = None;
+        self.pending_window_position = self.config.window_positions.main;
+        self.prepare_viewport_resize(ctx);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(MIN_WINDOW_SIZE));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        ctx.request_repaint();
+    }
+
+    fn open_notebook(&mut self, ctx: &egui::Context) {
+        self.expand_window(ctx);
+        self.tab = 0;
+        self.section = 2;
+        if self.target.is_none() {
+            match self.book.entries(&self.observer()) {
+                Ok(entries) => {
+                    if let Some(entry) = entries.into_iter().next() {
+                        let target = Character {
+                            name: entry.name,
+                            server: entry.server,
+                            ..Default::default()
+                        };
+                        self.select(refreshed_target(&self.config.characters, &target));
+                    }
+                }
+                Err(error) => self.status = error.to_string(),
+            }
+        }
+    }
+
+    fn paint_overlay(&self, ui: &egui::Ui) -> egui::Rect {
+        let shell = ui.max_rect();
+        ui.painter().rect_filled(
+            shell,
+            OVERLAY_RADIUS,
+            self.config.appearance.overlay_background(),
+        );
+        ui.painter().rect_stroke(
+            shell,
+            OVERLAY_RADIUS,
+            egui::Stroke::new(1_f32, theme::LINE),
+            egui::StrokeKind::Inside,
+        );
+        shell
+    }
+
+    fn mini_bar_ui(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                let shell = self.paint_overlay(ui);
+                let mut bar = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("mini-bar")
+                        .max_rect(shell.shrink2(egui::vec2(12., 5.)))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                bar.spacing_mut().item_spacing.x = 8.;
+                bar.spacing_mut().button_padding = egui::vec2(9., 6.);
+                bar.add(
+                    egui::Label::new(RichText::new("NEXUS").strong().color(theme::GOLD))
+                        .selectable(false),
+                )
+                .on_hover_text("Glisser pour déplacer la mini-barre");
+                let drag_right = bar
+                    .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button("Ouvrir")
+                            .on_hover_text("Rétablir la fenêtre principale")
+                            .clicked()
+                        {
+                            self.expand_window(ctx);
+                        }
+                        if ui
+                            .button("Carnet")
+                            .on_hover_text("Ouvrir le carnet privé")
+                            .clicked()
+                        {
+                            self.open_notebook(ctx);
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.busy,
+                                egui::Button::new(
+                                    RichText::new("Lire la cible").color(theme::GOLD),
+                                ),
+                            )
+                            .on_hover_text("Lire le nom de la cible dans SWTOR")
+                            .clicked()
+                        {
+                            self.scan(ctx, OcrSubject::Target);
+                        }
+                        let drag_right = ui.available_rect_before_wrap().right();
+                        if self.busy {
+                            ui.spinner();
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&self.status).small().color(theme::MUTED),
+                                )
+                                .selectable(false)
+                                .truncate(),
+                            )
+                            .on_hover_text(&self.status);
+                        }
+                        drag_right
+                    })
+                    .inner;
+                self.drag_area(
+                    &bar,
+                    egui::Rect::from_min_max(shell.min, egui::pos2(drag_right, shell.bottom())),
+                );
+                ui.advance_cursor_after_rect(shell);
+            });
+    }
+
     fn titlebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             let brand = ui.horizontal(|ui| {
@@ -1150,60 +1799,83 @@ impl App {
                     [rect.left_center(), rect.right_center()],
                     egui::Stroke::new(1_f32, theme::GOLD),
                 );
-                ui.label(RichText::new("NEXUS").size(23.).strong().color(theme::TEXT));
+                ui.add(
+                    egui::Label::new(RichText::new("NEXUS").size(23.).strong().color(theme::TEXT))
+                        .selectable(false),
+                );
                 if !self.compact {
                     theme::caption(ui, "COMPAGNON RP");
                 }
             });
-            if brand.response.interact(egui::Sense::drag()).drag_started() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(egui::Button::new(RichText::new("×").size(23.)).frame(false))
-                    .on_hover_text("Fermer Nexus")
-                    .clicked()
-                {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                if ui
-                    .add(egui::Button::new("—").frame(false))
-                    .on_hover_text("Réduire la fenêtre")
-                    .clicked()
-                {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                }
-                if self.client.demo.is_some() {
-                    theme::badge(ui, "DÉMO", theme::TEAL);
-                }
-            });
+            let drag_right = ui
+                .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new("×").size(23.)).frame(false))
+                        .on_hover_text("Fermer Nexus")
+                        .clicked()
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if ui
+                        .add(egui::Button::new("—").frame(false))
+                        .on_hover_text("Réduire en mini-barre")
+                        .clicked()
+                    {
+                        self.collapse_window(ctx);
+                    }
+                    if self.client.demo.is_some() {
+                        let mode = if self.config.demo_without_examples {
+                            "LOCAL"
+                        } else {
+                            "DÉMO"
+                        };
+                        theme::badge(ui, mode, theme::TEAL);
+                    }
+                    ui.available_rect_before_wrap().right()
+                })
+                .inner;
+            let title = brand.response.rect;
+            self.drag_area(
+                ui,
+                egui::Rect::from_min_max(title.min, egui::pos2(drag_right, title.bottom())),
+            );
         });
     }
 
     fn navigation(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal_wrapped(|ui| {
-            let own = self.own();
             let previous = self.config.active.clone();
             let mut selected = previous.clone();
             theme::caption(ui, "JE JOUE");
             egui::ComboBox::from_id_salt("active")
                 .width(if self.compact { 150. } else { 210. })
                 .selected_text(
-                    own.iter()
-                        .find(|c| c.id == previous)
+                    self.active_character()
                         .map(|c| c.name.as_str())
                         .unwrap_or("Choisir mon personnage"),
                 )
                 .show_ui(ui, |ui| {
-                    for c in own {
-                        ui.selectable_value(&mut selected, c.id, &c.name);
+                    for c in self.played_characters() {
+                        ui.selectable_value(
+                            &mut selected,
+                            c.id.clone(),
+                            format!("{} · {}", c.name, c.server),
+                        );
                     }
                 });
-            if selected != previous && self.save_note() {
-                self.config.active = selected;
-                if let Err(e) = self.load_note().and_then(|_| self.persist()) {
+            if selected != previous {
+                if let Err(e) = self.activate(selected) {
                     self.status = e.to_string();
                 }
+            }
+            if ui.button("Mon personnage…").clicked() && self.player_form.is_none() {
+                self.player_form = Some(PlayerForm {
+                    server: self
+                        .active_character()
+                        .map(|c| c.server.clone())
+                        .unwrap_or_default(),
+                    ..Default::default()
+                });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.menu_button("Options", |ui| {
@@ -1223,6 +1895,7 @@ impl App {
                         ));
                     }
                     if ui.checkbox(&mut self.compact, "Format compact").changed() {
+                        self.prepare_viewport_resize(ctx);
                         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(if self.compact {
                             egui::vec2(720., 640.)
                         } else {
@@ -1277,17 +1950,9 @@ impl App {
 
     fn shell_ui(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.inner_margin(8))
+            .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
-                let shell = ui.max_rect();
-                ui.painter()
-                    .rect_filled(shell, 16, self.config.appearance.background());
-                ui.painter().rect_stroke(
-                    shell,
-                    16,
-                    egui::Stroke::new(1_f32, theme::LINE),
-                    egui::StrokeKind::Inside,
-                );
+                let shell = self.paint_overlay(ui);
                 let inner = shell.shrink(18.);
                 let mut header = ui.new_child(
                     egui::UiBuilder::new()
@@ -1362,13 +2027,13 @@ impl App {
                 );
                 if show_shortcuts {
                     footer.label(
-                        RichText::new("Ctrl+Alt+F  cible   /   Ctrl+Alt+O  masquer")
+                        RichText::new("Ctrl+Alt+F  cible   /   Ctrl+Alt+O  interface")
                             .size(10.)
                             .color(theme::MUTED),
                     );
                 }
                 drop(footer);
-                let corner = ui.max_rect().right_bottom() - egui::vec2(2., 2.);
+                let corner = shell.right_bottom() - egui::vec2(7., 7.);
                 let grip = egui::Rect::from_min_max(corner - egui::vec2(14., 14.), corner);
                 let response =
                     ui.interact(grip, ui.id().with("resize-overlay"), egui::Sense::drag());
@@ -1397,71 +2062,208 @@ impl App {
     }
 
     fn opacity_control(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut mode_changed = false;
+        if cfg!(windows) {
+            mode_changed = ui
+                .checkbox(
+                    &mut self.config.appearance.windows_compatibility,
+                    "Transparence Windows",
+                )
+                .on_hover_text("Applique l’opacité à toute la fenêtre, texte compris.")
+                .changed();
+        }
+        let label = if self.config.appearance.windows_opacity().is_some() {
+            "Opacité de la fenêtre"
+        } else {
+            "Opacité du fond"
+        };
         let response = ui.add(
             egui::Slider::new(&mut self.config.appearance.opacity_percent, 45..=100)
-                .text("Opacité du fond")
+                .text(label)
                 .suffix(" %"),
         );
-        if response.changed() {
+        if mode_changed || response.changed() {
             theme::apply(ctx, self.config.appearance);
         }
-        if response.drag_stopped() || (response.changed() && !response.dragged()) {
+        if mode_changed || response.drag_stopped() || (response.changed() && !response.dragged()) {
             if let Err(e) = self.persist() {
                 self.status = format!("Impossible d’enregistrer l’apparence : {e}");
             }
         }
     }
 
+    #[cfg(windows)]
+    fn set_window_opacity(&mut self, ctx: &egui::Context, opacity: Option<u8>) {
+        if let Err(error) = self.window.apply_opacity(opacity) {
+            self.config.appearance.windows_compatibility = false;
+            theme::apply(ctx, self.config.appearance);
+            self.status = format!("Transparence Windows indisponible : {error}");
+        }
+    }
+
+    fn prepare_viewport_resize(&mut self, _ctx: &egui::Context) {
+        #[cfg(windows)]
+        if self.config.appearance.windows_opacity().is_some() {
+            // Let the OpenGL surface present at its new size before layering it again.
+            let delay = Duration::from_millis(150);
+            self.set_window_opacity(_ctx, None);
+            self.resume_opacity_at = Some(std::time::Instant::now() + delay);
+            _ctx.request_repaint_after(delay);
+        }
+    }
+
     fn calibration_ui(&mut self, ctx: &egui::Context) {
-        let Some(mut setup) = self.calibration.take() else {
+        let Some((subject, mut setup)) = self.calibration.take() else {
             return;
         };
-        match setup.show(ctx) {
-            crate::calibration::Action::Continue => self.calibration = Some(setup),
+        match setup.show(ctx, |ui, area| self.drag_area(ui, area)) {
+            crate::calibration::Action::Continue => self.calibration = Some((subject, setup)),
             crate::calibration::Action::Cancel => {
+                self.prepare_viewport_resize(ctx);
                 setup.restore(ctx);
-                self.settings = true;
+                self.pending_window_position = self.config.window_positions.main;
+                self.settings = matches!(subject, OcrSubject::Target);
                 self.status = "Réglage annulé. La zone précédente est conservée.".into();
             }
             crate::calibration::Action::Save(rect) => {
-                let previous = self.config.rect;
-                self.config.rect = Some(rect.0);
+                let previous = subject.rect(&mut self.config).replace(rect.0);
                 match self.persist() {
                     Ok(()) => {
-                        self.rect_text = rect.0.map(|v| v.to_string()).join(", ");
+                        self.prepare_viewport_resize(ctx);
                         setup.restore(ctx);
-                        self.settings = true;
-                        self.status = "Zone OCR enregistrée. Ctrl+Alt+F pour lire la cible.".into();
+                        self.pending_window_position = self.config.window_positions.main;
+                        match subject {
+                            OcrSubject::Target => {
+                                self.rect_text = rect.0.map(|v| v.to_string()).join(", ");
+                                self.settings = true;
+                                self.status =
+                                    "Zone OCR enregistrée. Ctrl+Alt+F pour lire la cible.".into();
+                            }
+                            OcrSubject::Player => {
+                                self.status =
+                                    "Zone OCR enregistrée. Clique sur Lire mon nom en jeu.".into();
+                            }
+                        }
                     }
                     Err(e) => {
-                        self.config.rect = previous;
+                        *subject.rect(&mut self.config) = previous;
                         setup.error = format!("Impossible d’enregistrer : {e}");
-                        self.calibration = Some(setup);
+                        self.calibration = Some((subject, setup));
                     }
                 }
             }
+        }
+    }
+
+    fn player_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut form) = self.player_form.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut scan = false;
+        let mut calibrate = false;
+        let mut submit = false;
+        egui::Window::new("Mon personnage")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(390.)
+            .show(ctx, |ui| {
+                ui.add_enabled_ui(!self.busy, |ui| {
+                    ui.label("Nom exact en jeu");
+                    ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(f32::INFINITY));
+                    ui.label("Serveur SWTOR");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut form.server).desired_width(f32::INFINITY),
+                    );
+                    if self.hotkeys.available() {
+                        ui.horizontal_wrapped(|ui| {
+                            scan = ui.button("Lire mon nom en jeu").clicked();
+                            if self.config.player_rect.is_some() {
+                                calibrate = ui.button("Régler la zone OCR").clicked();
+                            }
+                        });
+                        if self.config.player_rect.is_none() {
+                            ui.small(
+                                "À la première lecture, place le cadre sur ton nom dans SWTOR.",
+                            );
+                        }
+                    }
+                    ui.weak("Un nouveau personnage est enregistré sur ce PC.");
+                    submit = ui
+                        .add_enabled(
+                            !form.name.trim().is_empty() && !form.server.trim().is_empty(),
+                            egui::Button::new("Jouer ce personnage"),
+                        )
+                        .clicked();
+                });
+            });
+        if !open {
+            return;
+        }
+        if submit {
+            match self.add_or_activate_player(&form) {
+                Ok(true) => {
+                    self.status = format!("Tu joues {} · {}", form.name.trim(), form.server.trim());
+                    return;
+                }
+                Ok(false) => {}
+                Err(error) => self.status = error.to_string(),
+            }
+        }
+        self.player_form = Some(form);
+        if scan {
+            self.scan(ctx, OcrSubject::Player);
+        } else if calibrate {
+            self.begin_calibration(ctx, OcrSubject::Player);
         }
     }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        if let Err(error) = self
+            .window
+            .clip_to_client(ctx.pixels_per_point(), &mut self.window_region)
+        {
+            self.status = error.to_string();
+        }
+        #[cfg(windows)]
+        match self
+            .resume_opacity_at
+            .and_then(|when| when.checked_duration_since(std::time::Instant::now()))
+        {
+            Some(remaining) => ctx.request_repaint_after(remaining),
+            None => {
+                self.resume_opacity_at = None;
+                self.set_window_opacity(ctx, self.config.appearance.windows_opacity());
+            }
+        }
         if self.initialize_window {
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                 egui::WindowLevel::AlwaysOnTop,
             ));
             self.initialize_window = false;
         }
+        #[cfg(windows)]
+        self.update_window_drag(ctx);
+        self.update_window_position(ctx);
         self.poll(ctx);
         for event in self.hotkeys.poll() {
             match event {
-                1 if self.calibration.is_none() => self.scan(ctx),
+                1 if self.calibration.is_none() => self.scan(ctx, OcrSubject::Target),
                 2 if self.calibration.is_none() => {
-                    self.hidden = !self.hidden;
-                    if !self.hidden {
+                    if self.hidden || self.mini_bar.is_some() {
+                        self.hidden = false;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        // The native wakeup displays the window before egui can paint it again.
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        self.expand_window(ctx);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    } else {
+                        self.hidden = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                     }
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(!self.hidden));
                 }
                 99 => {
                     self.status =
@@ -1478,19 +2280,23 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested()) && !self.save_note() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+        if self.mini_bar.is_some() {
+            self.mini_bar_ui(ctx);
+            return;
+        }
         self.shell_ui(ctx);
+        if self.mini_bar.is_some() {
+            return;
+        }
         self.editor_ui(ctx);
         self.settings_ui(ctx);
+        self.player_ui(ctx);
         if let Some(mut name) = self.ocr_name.take() {
             let mut confirm = false;
             let mut cancel = false;
             egui::Window::new("Confirmer le nom reconnu").collapsible(false).show(ctx,|ui|{ui.label("Corrige le nom si nécessaire. Aucun rapprochement approximatif automatique.");ui.text_edit_singleline(&mut name);ui.horizontal(|ui|{confirm=ui.button("Ouvrir sa fiche").clicked();cancel=ui.button("Annuler").clicked();});});
             if confirm {
-                let server = self
-                    .own()
-                    .iter()
-                    .find(|c| c.id == self.config.active)
-                    .map(|c| c.server.clone());
+                let server = self.active_character().map(|c| c.server.clone());
                 if let Some(server) = server {
                     if !name.trim().is_empty() {
                         let c = self
