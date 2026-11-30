@@ -1,5 +1,7 @@
 # Nexus RP — prototype Rust
 
+[`v0.1.0-alpha.1` · Guide de démarrage Windows](docs/ALPHA.md). Pour construire le ZIP de cette alpha locale, exécuter `./scripts/build-alpha.ps1`. Le lancement de `nexus-desktop` sans argument ouvre l’alpha locale ; le client communautaire de développement reste accessible avec `--community`.
+
 Compagnon communautaire pour le RP sur SWTOR. Application native `egui`, service `axum`, SQLite embarqué et interactions Discord. Aucun Python, aucun navigateur embarqué, aucune analyse vidéo continue.
 
 **Prototype fonctionnel à valider en jeu, pas une version prête à distribuer à toute la communauté.** L’interface et le service partagent les mêmes règles métier. Le mode démo fonctionne sans serveur, sans Discord et sans connexion Internet.
@@ -83,6 +85,7 @@ Les membres sans overlay peuvent créer/modifier/consulter leurs fiches, créer/
 |---|---|
 | Fiches communautaires, lieux, scènes, permissions et présence | SQLite du service |
 | Fiches personnelles et notes | `private.sqlite` sur le PC |
+| Notes d’événement | `private.sqlite` sur le PC, dans l’onglet **Notes d’événement** |
 | Identité active, cache des fiches publiques et session | `settings.json` sur le PC |
 | Export du carnet actif | Fichier JSON choisi par l’utilisateur |
 

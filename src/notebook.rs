@@ -8,6 +8,14 @@ use std::path::{Path, PathBuf};
 pub struct Notebook {
     path: PathBuf,
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EventNote {
+    pub id: Option<i64>,
+    pub title: String,
+    pub body: String,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Export {
     format: String,
@@ -24,7 +32,10 @@ impl Notebook {
         let this = Self {
             path: path.as_ref().into(),
         };
-        this.db()?.execute_batch("CREATE TABLE IF NOT EXISTS entries(observer TEXT NOT NULL,server TEXT NOT NULL,target TEXT NOT NULL,name TEXT NOT NULL,description TEXT NOT NULL,notes TEXT NOT NULL,PRIMARY KEY(observer,server,target));")?;
+        this.db()?.execute_batch(
+            "CREATE TABLE IF NOT EXISTS entries(observer TEXT NOT NULL,server TEXT NOT NULL,target TEXT NOT NULL,name TEXT NOT NULL,description TEXT NOT NULL,notes TEXT NOT NULL,PRIMARY KEY(observer,server,target));
+             CREATE TABLE IF NOT EXISTS event_notes(id INTEGER PRIMARY KEY,title TEXT NOT NULL,body TEXT NOT NULL,updated_at INTEGER NOT NULL DEFAULT (unixepoch()));",
+        )?;
         Ok(this)
     }
     fn db(&self) -> Result<Connection> {
@@ -69,6 +80,54 @@ impl Notebook {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
+
+    pub fn event_notes(&self) -> Result<Vec<EventNote>> {
+        let db = self.db()?;
+        let mut query =
+            db.prepare("SELECT id,title,body FROM event_notes ORDER BY updated_at DESC,id DESC")?;
+        let rows = query
+            .query_map([], |row| {
+                Ok(EventNote {
+                    id: Some(row.get(0)?),
+                    title: row.get(1)?,
+                    body: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn save_event_note(&self, note: &EventNote) -> Result<EventNote> {
+        let title = note.title.trim();
+        ensure!(
+            !title.is_empty() && title.chars().count() <= 160,
+            "Saisis un titre de 160 caractères maximum."
+        );
+        ensure!(note.body.len() <= 100_000, "Cette note est trop longue.");
+        let db = self.db()?;
+        let id = if let Some(id) = note.id {
+            ensure!(
+                db.execute(
+                    "UPDATE event_notes SET title=?1,body=?2,updated_at=unixepoch() WHERE id=?3",
+                    params![title, note.body, id],
+                )? == 1,
+                "Cette note est introuvable."
+            );
+            id
+        } else {
+            db.execute(
+                "INSERT INTO event_notes(title,body) VALUES(?1,?2)",
+                params![title, note.body],
+            )?;
+            db.last_insert_rowid()
+        };
+        Ok(EventNote {
+            id: Some(id),
+            title: title.into(),
+            body: note.body.clone(),
+        })
+    }
+
     pub fn export(&self, path: &Path, observer: &str) -> Result<()> {
         let payload = Export {
             format: "nexus-private-notebook".into(),

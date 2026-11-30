@@ -1,10 +1,10 @@
-use crate::{model::*, notebook::Notebook, store::Store, theme};
+use crate::{event_notes::EventNotes, model::*, notebook::Notebook, store::Store, theme};
 use anyhow::{ensure, Context, Result};
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
     time::{Duration, Instant},
 };
@@ -12,6 +12,14 @@ use std::{
 const OVERLAY_RADIUS: u8 = 16;
 const MIN_WINDOW_SIZE: egui::Vec2 = egui::vec2(650., 520.);
 const MINI_BAR_SIZE: egui::Vec2 = egui::vec2(510., 54.);
+const EVENT_NOTES_TAB: u8 = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LaunchMode {
+    Alpha,
+    Demo,
+    Community,
+}
 
 type WindowPosition = [i32; 2];
 
@@ -37,12 +45,39 @@ struct Config {
     #[serde(default)]
     demo_without_examples: bool,
     #[serde(default)]
+    ocr_setup_complete: bool,
+    #[serde(default)]
     appearance: theme::Appearance,
     #[serde(default)]
     window_positions: WindowPositions,
 }
+
+fn load_config(dir: &Path) -> Config {
+    std::fs::read(dir.join("settings.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn profile_directory(root: &Path, mode: LaunchMode) -> PathBuf {
+    match mode {
+        LaunchMode::Alpha => {
+            let local = root.join("local");
+            let demo = root.join("demo");
+            if !local.exists() && load_config(&demo).demo_without_examples {
+                demo
+            } else {
+                local
+            }
+        }
+        LaunchMode::Demo => root.join("demo"),
+        LaunchMode::Community => root.join("community"),
+    }
+}
+
 #[derive(Clone)]
 struct Client {
+    online: bool,
     url: String,
     token: String,
     demo: Option<Store>,
@@ -88,6 +123,7 @@ impl Client {
                 _ => anyhow::bail!("Action indisponible en démo"),
             };
         }
+        ensure!(self.online, "Fonction communautaire · Soon");
         let url = reqwest::Url::parse(&self.url).context("Adresse du service invalide")?;
         ensure!(
             url.scheme() == "https"
@@ -142,7 +178,7 @@ enum Job {
     Ocr(OcrSubject),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum OcrSubject {
     Target,
     Player,
@@ -394,10 +430,12 @@ impl OverlayWindow {
 }
 
 pub struct App {
+    alpha: bool,
     dir: PathBuf,
     config: Config,
     client: Client,
     book: Notebook,
+    event_notes: EventNotes,
     scenes: Vec<Scene>,
     places: Vec<Place>,
     scene: Option<Scene>,
@@ -416,6 +454,7 @@ pub struct App {
     service_url: String,
     rect_text: String,
     calibration: Option<(OcrSubject, crate::calibration::Calibration)>,
+    ocr_setup: Option<OcrSubject>,
     editor: Option<Editor>,
     ocr_name: Option<String>,
     player_form: Option<PlayerForm>,
@@ -438,21 +477,31 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, demo: bool) -> Result<Self> {
+    pub fn new(cc: &eframe::CreationContext<'_>, mode: LaunchMode) -> Result<Self> {
         let dirs = directories::ProjectDirs::from("fr", "NexusRP", "NexusRP")
             .context("Dossier utilisateur introuvable")?;
-        let dir = dirs
-            .data_local_dir()
-            .join(if demo { "demo" } else { "community" });
+        let alpha = mode == LaunchMode::Alpha;
+        let dir = profile_directory(dirs.data_local_dir(), mode);
         std::fs::create_dir_all(&dir)?;
-        let mut config: Config = std::fs::read(dir.join("settings.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        if config.url.is_empty() {
+        let mut config = load_config(&dir);
+        if alpha {
+            config.characters.clear();
+            config.user = Identity::default();
+            if !config
+                .local_characters
+                .iter()
+                .any(|character| character.id == config.active)
+            {
+                config.active = config
+                    .local_characters
+                    .first()
+                    .map(|character| character.id.clone())
+                    .unwrap_or_default();
+            }
+        } else if config.url.is_empty() {
             config.url = "http://127.0.0.1:8765".into();
         }
-        let store = if demo {
+        let store = if mode == LaunchMode::Demo {
             let s = Store::new(dir.join("demo.sqlite"))?;
             s.prepare_demo(!config.demo_without_examples)?;
             Some(s)
@@ -460,11 +509,13 @@ impl App {
             None
         };
         let client = Client {
+            online: !alpha,
             url: config.url.clone(),
             token: config.token.clone(),
             demo: store,
         };
         let book = Notebook::new(dir.join("private.sqlite"))?;
+        let event_notes = EventNotes::load(&book)?;
         let (tx, rx) = mpsc::channel();
         config.appearance.normalize();
         theme::apply(&cc.egui_ctx, config.appearance);
@@ -474,22 +525,38 @@ impl App {
             .unwrap_or_default();
         let window = OverlayWindow::new(cc)?;
         let pending_window_position = config.window_positions.main;
+        let ocr_setup = (alpha
+            && cfg!(windows)
+            && !config.ocr_setup_complete
+            && (config.rect.is_none() || config.player_rect.is_none()))
+        .then_some(if config.player_rect.is_some() {
+            OcrSubject::Target
+        } else {
+            OcrSubject::Player
+        });
         let ctx = cc.egui_ctx.clone();
         let mut this = Self {
+            alpha,
             service_url: config.url.clone(),
             dir,
             config,
             client,
             book,
+            event_notes,
             scenes: vec![],
             places: vec![],
             scene: None,
             target: None,
             note: PrivateEntry::default(),
             tab: 0,
-            section: 0,
+            section: if alpha { 2 } else { 0 },
             query: String::new(),
-            status: "Lie ton compte avec /lier sur Discord, puis ouvre les paramètres.".into(),
+            status: if alpha {
+                "Alpha · profil local"
+            } else {
+                "Lie ton compte avec /lier sur Discord, puis ouvre les paramètres."
+            }
+            .into(),
             busy: false,
             dirty: false,
             tx,
@@ -498,6 +565,7 @@ impl App {
             code: String::new(),
             rect_text,
             calibration: None,
+            ocr_setup,
             editor: None,
             ocr_name: None,
             player_form: None,
@@ -518,7 +586,7 @@ impl App {
             resume_opacity_at: None,
             hotkeys: crate::ocr::Hotkeys::new(move || window.reveal(&ctx)),
         };
-        if demo || !this.client.token.is_empty() {
+        if !alpha && (mode == LaunchMode::Demo || !this.client.token.is_empty()) {
             this.refresh(&cc.egui_ctx);
         }
         Ok(this)
@@ -648,6 +716,7 @@ impl App {
                     return Ok(());
                 }
                 self.client = Client {
+                    online: true,
                     url: url.clone(),
                     token: v["token"].as_str().context("Session manquante")?.into(),
                     demo: None,
@@ -664,6 +733,7 @@ impl App {
                     player_rect: self.config.player_rect,
                     local_characters: std::mem::take(&mut self.config.local_characters),
                     demo_without_examples: self.config.demo_without_examples,
+                    ocr_setup_complete: self.config.ocr_setup_complete,
                     appearance: self.config.appearance,
                     window_positions: self.config.window_positions,
                     ..Default::default()
@@ -826,7 +896,11 @@ impl App {
             match subject {
                 OcrSubject::Target => {
                     self.expand_window(ctx);
-                    self.settings = true;
+                    if self.alpha && self.hotkeys.available() {
+                        self.ocr_setup = Some(OcrSubject::Target);
+                    } else {
+                        self.settings = true;
+                    }
                     self.status = "Configure le rectangle du nom de cible.".into();
                 }
                 OcrSubject::Player => self.begin_calibration(ctx, subject),
@@ -1048,7 +1122,15 @@ impl App {
                         self.create_private();
                         ui.close_menu();
                     }
-                    if ui.button("Ma fiche communautaire").clicked() {
+                    let label = if self.alpha {
+                        "Ma fiche communautaire · Soon"
+                    } else {
+                        "Ma fiche communautaire"
+                    };
+                    if ui
+                        .add_enabled(!self.alpha, egui::Button::new(label))
+                        .clicked()
+                    {
                         self.editor = Some(Editor::Character(Character {
                             server: "The Leviathan".into(),
                             ..Default::default()
@@ -1095,10 +1177,12 @@ impl App {
                 });
             });
             ui.add_space(8.);
-            ui.horizontal(|ui|{
+            ui.horizontal_wrapped(|ui|{
                 for (section,label) in [(0,if narrow{"RP"}else{"RP observable"}),(1,"Hors RP"),(2,if narrow{"Carnet privé"}else{"Mon carnet privé"})]{
                     let selected=self.section==section;
-                    if ui.add(egui::Button::new(RichText::new(label).color(if selected{theme::TEAL}else{theme::MUTED})).fill(if selected{theme::TEAL.gamma_multiply(0.1)}else{Color32::TRANSPARENT})).clicked(){self.section=section;}
+                    let available = !self.alpha || section == 2;
+                    let label = if available { label.to_owned() } else { format!("{label} · Soon") };
+                    if ui.add_enabled(available, egui::Button::new(RichText::new(label).color(if selected{theme::TEAL}else{theme::MUTED})).fill(if selected{theme::TEAL.gamma_multiply(0.1)}else{Color32::TRANSPARENT})).clicked(){self.section=section;}
                 }
             });
             ui.separator();
@@ -1486,14 +1570,18 @@ impl App {
         }
         let mut open = true;
         egui::Window::new("Paramètres").open(&mut open).default_width(520.).vscroll(true).show(ctx,|ui|{
-            ui.label("Service communautaire (HTTPS hors localhost)");
-            ui.text_edit_singleline(&mut self.service_url);
-            ui.label("Code privé reçu avec /lier sur Discord");
-            ui.add(egui::TextEdit::singleline(&mut self.code).password(true));
-            if ui.add_enabled(!self.busy&&!self.code.trim().is_empty(),egui::Button::new("Lier Discord")).clicked(){
-                let c=Client{url:self.service_url.trim().into(),token:String::new(),demo:None};
-                let code=self.code.trim().to_owned();let url=c.url.clone();
-                self.work(ctx,Job::Login(url),move||c.call("POST","/auth/redeem",json!({"code":code})));
+            if self.alpha {
+                ui.add_enabled(false, egui::Button::new("Connexion Discord · Soon"));
+            } else {
+                ui.label("Service communautaire (HTTPS hors localhost)");
+                ui.text_edit_singleline(&mut self.service_url);
+                ui.label("Code privé reçu avec /lier sur Discord");
+                ui.add(egui::TextEdit::singleline(&mut self.code).password(true));
+                if ui.add_enabled(!self.busy&&!self.code.trim().is_empty(),egui::Button::new("Lier Discord")).clicked(){
+                    let c=Client{online:true,url:self.service_url.trim().into(),token:String::new(),demo:None};
+                    let code=self.code.trim().to_owned();let url=c.url.clone();
+                    self.work(ctx,Job::Login(url),move||c.call("POST","/auth/redeem",json!({"code":code})));
+                }
             }
             ui.separator();
             ui.strong("Apparence de l’overlay");
@@ -1527,7 +1615,9 @@ impl App {
             ui.weak("Fenêtré sans bordure recommandé. Réajuste le cadre après un changement d’interface.");
             ui.separator();
             ui.small(format!("Données locales : {}",self.dir.display()));
-            ui.small("Prototype : jeton local en clair (24 h), carnet non chiffré. Aucun relevé de performance validé pour le moment.");
+            if !self.alpha {
+                ui.small("Prototype : jeton local en clair (24 h), carnet non chiffré. Aucun relevé de performance validé pour le moment.");
+            }
         });
         if !open {
             self.settings = false;
@@ -1825,7 +1915,9 @@ impl App {
                     {
                         self.collapse_window(ctx);
                     }
-                    if self.client.demo.is_some() {
+                    if self.alpha {
+                        theme::badge(ui, "ALPHA", theme::TEAL);
+                    } else if self.client.demo.is_some() {
                         let mode = if self.config.demo_without_examples {
                             "LOCAL"
                         } else {
@@ -1904,6 +1996,11 @@ impl App {
                             egui::vec2(1080., 760.)
                         }));
                     }
+                    if self.hotkeys.available() && ui.button("Assistant OCR…").clicked() {
+                        self.settings = false;
+                        self.ocr_setup = Some(OcrSubject::Player);
+                        ui.close_menu();
+                    }
                     if ui
                         .button("Paramètres…")
                         .on_hover_text("Connexion Discord, apparence et zone OCR")
@@ -1913,8 +2010,16 @@ impl App {
                         ui.close_menu();
                     }
                 });
+                let refresh_label = if self.alpha {
+                    "Actualiser · Soon"
+                } else {
+                    "Actualiser"
+                };
                 if ui
-                    .add_enabled(!self.busy, egui::Button::new("Actualiser").frame(false))
+                    .add_enabled(
+                        !self.alpha && !self.busy,
+                        egui::Button::new(refresh_label).frame(false),
+                    )
                     .clicked()
                 {
                     self.refresh(ctx);
@@ -1922,9 +2027,20 @@ impl App {
             });
         });
         ui.add_space(4.);
-        ui.horizontal(|ui| {
-            for (tab, label) in [(0, "Personnages"), (1, "Scènes RP"), (2, "Lieux & menus")] {
+        ui.horizontal_wrapped(|ui| {
+            for (tab, label) in [
+                (0, "Personnages"),
+                (1, "Scènes RP"),
+                (2, "Lieux & menus"),
+                (EVENT_NOTES_TAB, "Notes d’événement"),
+            ] {
                 let active = self.tab == tab;
+                let available = !self.alpha || !matches!(tab, 1 | 2);
+                let label = if available {
+                    label.to_owned()
+                } else {
+                    format!("{label} · Soon")
+                };
                 let button = egui::Button::new(RichText::new(label).color(if active {
                     theme::GOLD
                 } else {
@@ -1943,7 +2059,7 @@ impl App {
                         Color32::TRANSPARENT
                     },
                 ));
-                if ui.add(button).clicked() {
+                if ui.add_enabled(available, button).clicked() {
                     self.tab = tab;
                 }
             }
@@ -1989,6 +2105,7 @@ impl App {
                     1 => {
                         egui::ScrollArea::vertical().show(&mut pane, |ui| self.scenes_ui(ui, ctx));
                     }
+                    EVENT_NOTES_TAB => self.event_notes.show(&mut pane, &self.book),
                     _ => {
                         egui::ScrollArea::vertical().show(&mut pane, |ui| self.places_ui(ui));
                     }
@@ -2114,17 +2231,97 @@ impl App {
         }
     }
 
+    fn finish_ocr_setup(&mut self) {
+        self.ocr_setup = None;
+        self.config.ocr_setup_complete = true;
+        self.status = if self.config.active.is_empty() {
+            "Ajoute ton personnage dans Mon personnage…".into()
+        } else {
+            "Assistant OCR terminé.".into()
+        };
+        if let Err(error) = self.persist() {
+            self.status = format!("Impossible d’enregistrer la fin de l’assistant : {error}");
+        }
+    }
+
+    fn advance_ocr_setup(&mut self, subject: OcrSubject) {
+        match subject {
+            OcrSubject::Player => self.ocr_setup = Some(OcrSubject::Target),
+            OcrSubject::Target => self.finish_ocr_setup(),
+        }
+    }
+
+    fn ocr_setup_ui(&mut self, ctx: &egui::Context) {
+        let Some(subject) = self.ocr_setup else {
+            return;
+        };
+        let configured = subject.rect(&mut self.config).is_some();
+        let (step, title, instruction) = match subject {
+            OcrSubject::Player => (
+                "Étape 1 sur 2",
+                "Ton personnage",
+                "Affiche ton propre nom dans l’interface de SWTOR.",
+            ),
+            OcrSubject::Target => (
+                "Étape 2 sur 2",
+                "Ta cible",
+                "Sélectionne un personnage dans SWTOR pour afficher son nom.",
+            ),
+        };
+        let dialog = egui::Modal::new(egui::Id::new("ocr-setup")).show(ctx, |ui| {
+            ui.set_width(360.);
+            ui.heading("Configurer la lecture OCR");
+            ui.small(step);
+            ui.strong(title);
+            ui.label(instruction);
+            ui.label(
+                "Glisse le cadre autour du nom seul, ajuste ses bords, puis clique sur Valider.",
+            );
+            if configured {
+                ui.weak("Une zone est déjà enregistrée.");
+            }
+            ui.horizontal_wrapped(|ui| {
+                let place = ui
+                    .button(if configured {
+                        "Ajuster le cadre"
+                    } else {
+                        "Placer le cadre"
+                    })
+                    .clicked();
+                let next = ui
+                    .button(match (configured, subject) {
+                        (false, _) => "Passer cette étape",
+                        (true, OcrSubject::Player) => "Suivant",
+                        (true, OcrSubject::Target) => "Terminer",
+                    })
+                    .clicked();
+                let later = ui.button("Plus tard").clicked();
+                (place, next, later)
+            })
+            .inner
+        });
+        let (place, next, later) = dialog.inner;
+        if place {
+            self.begin_calibration(ctx, subject);
+        } else if next {
+            self.advance_ocr_setup(subject);
+        } else if later || dialog.should_close() {
+            self.finish_ocr_setup();
+        }
+    }
+
     fn calibration_ui(&mut self, ctx: &egui::Context) {
         let Some((subject, mut setup)) = self.calibration.take() else {
             return;
         };
+        let from_setup = self.ocr_setup == Some(subject);
         match setup.show(ctx, |ui, area| self.drag_area(ui, area)) {
             crate::calibration::Action::Continue => self.calibration = Some((subject, setup)),
             crate::calibration::Action::Cancel => {
                 self.prepare_viewport_resize(ctx);
                 setup.restore(ctx);
                 self.pending_window_position = self.config.window_positions.main;
-                self.settings = matches!(subject, OcrSubject::Target);
+                self.settings = !from_setup && matches!(subject, OcrSubject::Target);
                 self.status = "Réglage annulé. La zone précédente est conservée.".into();
             }
             crate::calibration::Action::Save(rect) => {
@@ -2137,7 +2334,7 @@ impl App {
                         match subject {
                             OcrSubject::Target => {
                                 self.rect_text = rect.0.map(|v| v.to_string()).join(", ");
-                                self.settings = true;
+                                self.settings = !from_setup;
                                 self.status =
                                     "Zone OCR enregistrée. Ctrl+Alt+F pour lire la cible.".into();
                             }
@@ -2145,6 +2342,9 @@ impl App {
                                 self.status =
                                     "Zone OCR enregistrée. Clique sur Lire mon nom en jeu.".into();
                             }
+                        }
+                        if from_setup {
+                            self.advance_ocr_setup(subject);
                         }
                     }
                     Err(e) => {
@@ -2220,6 +2420,19 @@ impl App {
         }
     }
 
+    fn save_before_quit(&mut self) -> bool {
+        if !self.save_note() {
+            return false;
+        }
+        if !self.event_notes.save_pending(&self.book) {
+            if let Some(error) = &self.event_notes.error {
+                self.status = format!("Note d’événement : {error}");
+            }
+            return false;
+        }
+        true
+    }
+
     fn confirm_quit_ui(&mut self, ctx: &egui::Context) {
         let Some(error) = &self.quit_confirmation else {
             return;
@@ -2239,7 +2452,7 @@ impl App {
         });
         let (cancel, quit) = modal.inner;
         if quit {
-            if self.save_note() {
+            if self.save_before_quit() {
                 self.quit_confirmation = None;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else {
@@ -2283,10 +2496,16 @@ impl eframe::App for App {
         self.poll(ctx);
         for event in self.hotkeys.poll() {
             match event {
-                1 if self.calibration.is_none() && self.quit_confirmation.is_none() => {
+                1 if self.calibration.is_none()
+                    && self.quit_confirmation.is_none()
+                    && self.ocr_setup.is_none() =>
+                {
                     self.scan(ctx, OcrSubject::Target);
                 }
-                2 if self.calibration.is_none() && self.quit_confirmation.is_none() => {
+                2 if self.calibration.is_none()
+                    && self.quit_confirmation.is_none()
+                    && self.ocr_setup.is_none() =>
+                {
                     if self.hidden || self.mini_bar.is_some() {
                         self.hidden = false;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -2311,8 +2530,12 @@ impl eframe::App for App {
             self.calibration_ui(ctx);
             return;
         }
-        if ctx.input(|i| i.viewport().close_requested()) && !self.save_note() {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.save_before_quit() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.event_notes.error.is_some() {
+                self.expand_window(ctx);
+                self.tab = EVENT_NOTES_TAB;
+            }
         }
         if self.mini_bar.is_some() {
             self.mini_bar_ui(ctx);
@@ -2355,12 +2578,54 @@ impl eframe::App for App {
             }
         }
         self.confirm_quit_ui(ctx);
+        if self.quit_confirmation.is_none() {
+            self.ocr_setup_ui(ctx);
+        }
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.save_note();
+        self.save_before_quit();
         let _ = self.persist();
     }
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0., 0., 0., 0.]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alpha_reuses_only_an_existing_local_demo_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let demo = root.join("demo");
+        let local = root.join("local");
+        std::fs::create_dir(&demo).unwrap();
+        let settings = demo.join("settings.json");
+        std::fs::write(&settings, serde_json::to_vec(&Config::default()).unwrap()).unwrap();
+        assert_eq!(profile_directory(root, LaunchMode::Alpha), local);
+
+        let cleaned = Config {
+            demo_without_examples: true,
+            ..Config::default()
+        };
+        std::fs::write(settings, serde_json::to_vec(&cleaned).unwrap()).unwrap();
+        assert_eq!(profile_directory(root, LaunchMode::Alpha), demo);
+
+        std::fs::create_dir(&local).unwrap();
+        assert_eq!(profile_directory(root, LaunchMode::Alpha), local);
+    }
+
+    #[test]
+    fn alpha_client_rejects_community_requests_before_using_the_url() {
+        let client = Client {
+            online: false,
+            url: "invalid URL".into(),
+            token: String::new(),
+            demo: None,
+        };
+        let error = client.call("GET", "/characters", Value::Null).unwrap_err();
+        assert!(error.to_string().contains("Soon"));
     }
 }
