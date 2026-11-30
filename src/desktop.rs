@@ -419,6 +419,7 @@ pub struct App {
     editor: Option<Editor>,
     ocr_name: Option<String>,
     player_form: Option<PlayerForm>,
+    quit_confirmation: Option<String>,
     always_on_top: bool,
     compact: bool,
     mini_bar: Option<egui::Vec2>,
@@ -500,6 +501,7 @@ impl App {
             editor: None,
             ocr_name: None,
             player_form: None,
+            quit_confirmation: None,
             always_on_top: true,
             compact: false,
             mini_bar: None,
@@ -1814,7 +1816,7 @@ impl App {
                         .on_hover_text("Fermer Nexus")
                         .clicked()
                     {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        self.quit_confirmation = Some(String::new());
                     }
                     if ui
                         .add(egui::Button::new("—").frame(false))
@@ -2217,6 +2219,36 @@ impl App {
             self.begin_calibration(ctx, OcrSubject::Player);
         }
     }
+
+    fn confirm_quit_ui(&mut self, ctx: &egui::Context) {
+        let Some(error) = &self.quit_confirmation else {
+            return;
+        };
+        let modal = egui::Modal::new(egui::Id::new("confirm-quit")).show(ctx, |ui| {
+            ui.heading("Quitter Nexus ?");
+            ui.label("L’overlay et ses raccourcis seront fermés.");
+            if !error.is_empty() {
+                ui.colored_label(Color32::LIGHT_RED, error);
+            }
+            ui.horizontal(|ui| {
+                let cancel = ui.button("Annuler").clicked();
+                let quit = ui.button("Quitter Nexus").clicked();
+                (cancel, quit)
+            })
+            .inner
+        });
+        let (cancel, quit) = modal.inner;
+        if quit {
+            if self.save_note() {
+                self.quit_confirmation = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                self.quit_confirmation = Some(self.status.clone());
+            }
+        } else if cancel || modal.should_close() {
+            self.quit_confirmation = None;
+        }
+    }
 }
 
 impl eframe::App for App {
@@ -2251,8 +2283,10 @@ impl eframe::App for App {
         self.poll(ctx);
         for event in self.hotkeys.poll() {
             match event {
-                1 if self.calibration.is_none() => self.scan(ctx, OcrSubject::Target),
-                2 if self.calibration.is_none() => {
+                1 if self.calibration.is_none() && self.quit_confirmation.is_none() => {
+                    self.scan(ctx, OcrSubject::Target);
+                }
+                2 if self.calibration.is_none() && self.quit_confirmation.is_none() => {
                     if self.hidden || self.mini_bar.is_some() {
                         self.hidden = false;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -2320,6 +2354,7 @@ impl eframe::App for App {
                 self.ocr_name = Some(name);
             }
         }
+        self.confirm_quit_ui(ctx);
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_note();
