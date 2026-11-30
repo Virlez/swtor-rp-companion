@@ -1,6 +1,11 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 fn main() -> eframe::Result<()> {
-    let demo = std::env::args().any(|a| a == "--demo");
+    use nexus_rp::desktop::{App, LaunchMode};
+    let mode = match std::env::args().nth(1).as_deref() {
+        Some("--demo") => LaunchMode::Demo,
+        Some("--community") => LaunchMode::Community,
+        _ => LaunchMode::Alpha,
+    };
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_transparent(true)
@@ -13,6 +18,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Nexus · Compagnon RP",
         options,
-        Box::new(move |cc| Ok(Box::new(nexus_rp::desktop::App::new(cc, demo)?))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, mode)?))),
     )
 }

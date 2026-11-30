@@ -6,6 +6,8 @@ pub mod calibration;
 pub mod desktop;
 #[cfg(feature = "server")]
 pub mod discord;
+#[cfg(feature = "desktop")]
+mod event_notes;
 pub mod model;
 pub mod notebook;
 #[cfg(feature = "desktop")]

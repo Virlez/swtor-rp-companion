@@ -1,4 +1,8 @@
-use nexus_rp::{model::*, notebook::Notebook, store::Store};
+use nexus_rp::{
+    model::*,
+    notebook::{EventNote, Notebook},
+    store::Store,
+};
 
 fn setup() -> (tempfile::TempDir, Store) {
     let d = tempfile::tempdir().unwrap();
@@ -188,6 +192,57 @@ fn private_entries_are_isolated_and_publication_does_not_overwrite_them() {
         .unwrap()
         .contains("Contact fiable"));
 }
+
+#[test]
+fn event_notes_survive_reopening_an_existing_private_database() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("private.sqlite");
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch(
+        "CREATE TABLE entries(observer TEXT NOT NULL, server TEXT NOT NULL, target TEXT NOT NULL,
+             name TEXT NOT NULL, description TEXT NOT NULL, notes TEXT NOT NULL,
+             PRIMARY KEY(observer,server,target));
+         INSERT INTO entries VALUES('observer','leviathan','kael','Kael','','Carnet existant');",
+    )
+    .unwrap();
+    drop(old);
+
+    let notebook = Notebook::new(&path).unwrap();
+    let first = notebook
+        .save_event_note(&EventNote {
+            title: " Rencontre au port ".into(),
+            body: "Accueil\nÉchange de messages".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let second = notebook
+        .save_event_note(&EventNote {
+            title: first.title.clone(),
+            body: "Un autre événement".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_ne!(first.id, second.id);
+    let first = notebook
+        .save_event_note(&EventNote {
+            body: format!("{}\nRendez-vous demain", first.body),
+            ..first
+        })
+        .unwrap();
+    drop(notebook);
+
+    let reopened = Notebook::new(&path).unwrap();
+    let notes = reopened.event_notes().unwrap();
+    assert_eq!(notes.len(), 2);
+    assert!(notes.contains(&first));
+    assert!(notes.contains(&second));
+    assert_eq!(first.title, "Rencontre au port");
+    assert_eq!(
+        reopened.get("observer", "Leviathan", "Kael").unwrap().notes,
+        "Carnet existant"
+    );
+}
+
 #[test]
 fn export_roundtrip_keeps_existing_notes_and_import_targets_active_observer() {
     let (d, _) = setup();
