@@ -2119,6 +2119,7 @@ dependencies = [
  "hex",
  "http-body-util",
  "rand 0.8.8",
+ "raw-window-handle",
  "reqwest",
  "rfd",
  "rusqlite",

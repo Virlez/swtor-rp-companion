@@ -90,6 +90,7 @@ pub fn recognize(rect: [i32; 4]) -> Result<Vec<String>> {
         let _bitmap = Bitmap(bitmap);
         ensure!(!bits.is_null(), "Capture vide");
         let old = SelectObject(memory, bitmap);
+        ensure!(!old.is_invalid(), "Capture écran indisponible");
         struct Selection(HDC, HGDIOBJ);
         impl Drop for Selection {
             fn drop(&mut self) {
@@ -110,6 +111,7 @@ pub fn recognize(rect: [i32; 4]) -> Result<Vec<String>> {
             rect[1],
             SRCCOPY | CAPTUREBLT,
         )?;
+        GdiFlush().ok().context("Capture écran incomplète")?;
         let mut pixels =
             std::slice::from_raw_parts(bits as *const u8, (width * height * 4) as usize).to_vec();
         for pixel in pixels.as_chunks_mut::<4>().0 {
@@ -145,7 +147,7 @@ pub struct Hotkeys {
     thread_id: u32,
 }
 impl Hotkeys {
-    pub fn new(ctx: &eframe::egui::Context) -> Self {
+    pub fn new(wake_window: impl Fn() + Send + 'static) -> Self {
         #[cfg(windows)]
         {
             use windows::Win32::{
@@ -157,7 +159,6 @@ impl Hotkeys {
             };
             let (tx, receiver) = std::sync::mpsc::channel();
             let (id_tx, id_rx) = std::sync::mpsc::channel();
-            let ctx = ctx.clone();
             std::thread::spawn(move || unsafe {
                 // Créer la file de messages avant de publier l’identifiant du thread.
                 let mut msg = MSG::default();
@@ -171,11 +172,8 @@ impl Hotkeys {
                     }
                 }
                 while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                    if msg.message == WM_HOTKEY {
-                        let _ = tx.send(msg.wParam.0 as u32);
-                        // Réveiller aussi une fenêtre masquée pour permettre sa restauration.
-                        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
-                        ctx.request_repaint();
+                    if msg.message == WM_HOTKEY && tx.send(msg.wParam.0 as u32).is_ok() {
+                        wake_window();
                     }
                 }
                 for id in [1, 2] {
@@ -189,7 +187,7 @@ impl Hotkeys {
         }
         #[cfg(not(windows))]
         {
-            let _ = ctx;
+            let _ = wake_window;
             Self {}
         }
     }

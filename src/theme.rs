@@ -12,12 +12,14 @@ pub const LINE: Color32 = Color32::from_rgba_premultiplied(16, 20, 23, 36);
 #[serde(default)]
 pub struct Appearance {
     pub opacity_percent: u8,
+    pub windows_compatibility: bool,
 }
 
 impl Default for Appearance {
     fn default() -> Self {
         Self {
             opacity_percent: 78,
+            windows_compatibility: cfg!(windows),
         }
     }
 }
@@ -27,19 +29,27 @@ impl Appearance {
         self.opacity_percent = self.opacity_percent.clamp(45, 100);
     }
     pub fn background(self) -> Color32 {
-        Color32::from_rgba_unmultiplied(
-            10,
-            18,
-            27,
-            (self.opacity_percent.clamp(45, 100) as f32 * 2.55).round() as u8,
-        )
+        Color32::from_rgba_unmultiplied(10, 18, 27, self.opacity_alpha())
+    }
+    pub fn overlay_background(self) -> Color32 {
+        if self.windows_opacity().is_some() {
+            Color32::from_rgb(10, 18, 27)
+        } else {
+            self.background()
+        }
+    }
+    pub fn windows_opacity(self) -> Option<u8> {
+        (cfg!(windows) && self.windows_compatibility).then(|| self.opacity_alpha())
+    }
+    fn opacity_alpha(self) -> u8 {
+        ((u16::from(self.opacity_percent.clamp(45, 100)) * 255 + 50) / 100) as u8
     }
 }
 
 pub fn apply(ctx: &egui::Context, appearance: Appearance) {
     let mut v = egui::Visuals::dark();
     v.override_text_color = Some(TEXT);
-    v.panel_fill = appearance.background();
+    v.panel_fill = appearance.overlay_background();
     // Les menus et formulaires sont plus opaques pour garder les champs lisibles.
     v.window_fill = Color32::from_rgba_unmultiplied(17, 27, 39, 247);
     v.extreme_bg_color = Color32::from_rgb(12, 22, 33);
@@ -147,7 +157,10 @@ mod tests {
     }
     #[test]
     fn opacity_stays_within_usable_bounds() {
-        let mut a = Appearance { opacity_percent: 0 };
+        let mut a = Appearance {
+            opacity_percent: 0,
+            ..Appearance::default()
+        };
         a.normalize();
         assert_eq!(a.opacity_percent, 45);
         a.opacity_percent = 255;
