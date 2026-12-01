@@ -11,6 +11,9 @@ try {
         $command = Get-Command ISCC.exe -ErrorAction SilentlyContinue
         if ($command) { $IsccPath = $command.Source }
         foreach ($candidate in @(
+            "$env:ProgramFiles\Inno Setup 7\ISCC.exe",
+            "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 7\ISCC.exe",
             "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
             "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
             "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
@@ -19,7 +22,7 @@ try {
         }
     }
     if (-not $IsccPath -or -not (Test-Path -LiteralPath $IsccPath -PathType Leaf)) {
-        throw 'Installe Inno Setup 6 (https://jrsoftware.org/isdl.php), ou passe -IsccPath vers ISCC.exe.'
+        throw 'Installe Inno Setup 6 ou 7 (https://jrsoftware.org/isdl.php), ou passe -IsccPath vers ISCC.exe.'
     }
     & "$PSScriptRoot/build-alpha.ps1" -SkipBuild:$SkipBuild
     $metadataJson = cargo metadata --offline --locked --no-deps --format-version 1

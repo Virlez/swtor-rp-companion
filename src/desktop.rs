@@ -5,11 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, Sender},
-        Arc,
-    },
+    sync::mpsc::{self, Receiver, Sender},
     time::{Duration, Instant},
 };
 
@@ -492,7 +488,6 @@ pub struct App {
     #[cfg(windows)]
     resume_opacity_at: Option<std::time::Instant>,
     hotkeys: crate::ocr::Hotkeys,
-    wake_from_minimized: Arc<AtomicBool>,
 }
 
 impl App {
@@ -560,17 +555,14 @@ impl App {
         } else {
             OcrSubject::Player
         });
-        let wake_from_minimized = Arc::new(AtomicBool::new(false));
-        #[cfg(not(test))]
-        let minimized_on_wakeup = wake_from_minimized.clone();
         #[cfg(not(test))]
         let hotkeys = {
             let ctx = cc.egui_ctx.clone();
-            crate::ocr::Hotkeys::new(move || {
-                // Native wakeup restores the window before egui sees the queued hotkey.
-                minimized_on_wakeup.fetch_or(window.is_minimized(&ctx), Ordering::Relaxed);
-                window.reveal(&ctx);
-            })
+            let minimized_ctx = cc.egui_ctx.clone();
+            crate::ocr::Hotkeys::new(
+                move || window.reveal(&ctx),
+                move || window.is_minimized(&minimized_ctx),
+            )
         };
         #[cfg(test)]
         let hotkeys = crate::ocr::Hotkeys::disabled();
@@ -627,7 +619,6 @@ impl App {
             #[cfg(windows)]
             resume_opacity_at: None,
             hotkeys,
-            wake_from_minimized,
         };
         if !alpha && (mode == LaunchMode::Demo || !this.client.token.is_empty()) {
             this.refresh(&cc.egui_ctx);
@@ -2644,9 +2635,8 @@ impl eframe::App for App {
             self.initialize_window = false;
         }
         self.poll(ctx);
-        let wake_from_minimized = self.wake_from_minimized.swap(false, Ordering::Relaxed);
         for event in self.hotkeys.poll() {
-            match event {
+            match event.action {
                 1 if self.calibration.is_none()
                     && self.quit_confirmation.is_none()
                     && self.ocr_setup.is_none() =>
@@ -2659,7 +2649,7 @@ impl eframe::App for App {
                 {
                     if self.hidden
                         || self.mini_bar.is_some()
-                        || wake_from_minimized
+                        || event.was_minimized
                         || self.window.is_minimized(ctx)
                     {
                         self.hidden = false;

@@ -1,7 +1,10 @@
 //! Runs the actual overlay and OpenGL renderer against an isolated temporary profile.
 //! The window stays off-screen and does not register global hotkeys or access GitHub.
 use super::*;
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongW, IsIconic, ShowWindowAsync, GWL_EXSTYLE, SW_MINIMIZE, SW_SHOWNOACTIVATE,
     WS_EX_LAYERED,
@@ -19,6 +22,7 @@ struct RenderCheck {
     saw_minimized: Arc<AtomicBool>,
     recovery_observed: bool,
     _profile: tempfile::TempDir,
+    hotkey_sender: Sender<crate::ocr::HotkeyEvent>,
 }
 
 impl RenderCheck {
@@ -49,7 +53,7 @@ impl RenderCheck {
             })
             .count();
         ensure!(visible > 100, "étape {} : image vide ou noire", self.stage);
-        if matches!(self.stage, 1 | 3 | 5) {
+        if matches!(self.stage, 1 | 3 | 5 | 6) {
             let baseline = self.baseline.as_ref().unwrap();
             let different = image
                 .pixels
@@ -67,7 +71,7 @@ impl RenderCheck {
                 self.stage
             );
         }
-        if matches!(self.stage, 1 | 2 | 3 | 5) {
+        if matches!(self.stage, 1 | 2 | 3 | 5 | 6) {
             ensure!(
                 self.recovery_observed,
                 "étape {} : transparence Windows non réinitialisée après le changement de fenêtre",
@@ -111,6 +115,27 @@ impl RenderCheck {
             2 => ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1080., 760.))),
             3 => self.app.collapse_window(ctx),
             4 => self.app.expand_window(ctx),
+            5 => {
+                let window = self.app.window;
+                let wake = ctx.clone();
+                let sender = self.hotkey_sender.clone();
+                std::thread::spawn(move || {
+                    unsafe {
+                        let _ = ShowWindowAsync(window.hwnd(), SW_MINIMIZE);
+                    }
+                    std::thread::sleep(Duration::from_millis(180));
+                    // Queue the original state before the native wakeup restores the HWND.
+                    let was_minimized = unsafe { IsIconic(window.hwnd()).as_bool() };
+                    let _ = sender.send(crate::ocr::HotkeyEvent {
+                        action: 2,
+                        was_minimized,
+                    });
+                    unsafe {
+                        let _ = ShowWindowAsync(window.hwnd(), SW_SHOWNOACTIVATE);
+                    }
+                    wake.request_repaint();
+                });
+            }
             _ => {
                 self.finish(ctx, Ok(()));
                 return Ok(());
@@ -197,8 +222,11 @@ fn real_overlay_pixels_survive_minimize_restore_resize_and_mini_bar() {
         "Nexus · test de rendu",
         options,
         Box::new(move |cc| {
+            let mut app = App::new_at(cc, LaunchMode::Alpha, profile.path())?;
+            let (hotkeys, hotkey_sender) = crate::ocr::Hotkeys::test_channel();
+            app.hotkeys = hotkeys;
             Ok(Box::new(RenderCheck {
-                app: App::new_at(cc, LaunchMode::Alpha, profile.path())?,
+                app,
                 outcome,
                 baseline: None,
                 stage: 0,
@@ -208,6 +236,7 @@ fn real_overlay_pixels_survive_minimize_restore_resize_and_mini_bar() {
                 saw_minimized: Arc::new(AtomicBool::new(false)),
                 recovery_observed: false,
                 _profile: profile,
+                hotkey_sender,
             }))
         }),
     )

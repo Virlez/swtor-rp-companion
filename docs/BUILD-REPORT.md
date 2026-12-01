@@ -9,11 +9,13 @@ Version `0.1.0-alpha.2`, Windows x64 MSVC, Inno Setup 6.7.4.
 - `cargo fmt --all -- --check` : réussi.
 - `cargo test --offline --locked --all-targets` : **40 tests réussis**, dont sept tests de suivi des transitions Windows, un test du véritable rendu et sept tests de sélection des mises à jour et de gestion de leur état.
 - `cargo clippy --offline --locked --all-targets -- -D warnings` : réussi.
-- Test de rendu hors écran avec un profil temporaire : vraie réduction Windows, restauration, changements de dimensions, passage en mini-barre et retour. Dimensions, pixels et remise à zéro de la transparence Windows contrôlés. Aucun raccourci global enregistré, aucun accès réseau ni carnet personnel utilisé.
+- Test de rendu hors écran avec un profil temporaire : vraie réduction Windows, restauration, changements de dimensions, passage en mini-barre et retour, puis retour par un événement de raccourci injecté dans la file de test. Dimensions, pixels et remise à zéro de la transparence Windows contrôlés. Aucun raccourci global enregistré, aucun accès réseau ni carnet personnel utilisé.
 - Contrôle de sensibilité du test : retrait temporaire de la récupération native, échec attendu à la première restauration, puis remise en place de la correction. Le code livré conserve la récupération.
 - Comparaison SemVer des préversions, refus des brouillons et des paquets Windows incomplets, absence de rétrogradation, prise en compte des réglages et erreurs de vérification : couverts par les tests.
 
 Le test OpenGL vérifie le rendu de l’application et la transition native de transparence ; il ne remplace pas l’essai du compositeur Windows sur chaque pilote, du multi-écran, des changements de DPI ni de l’OCR en jeu. La mise à jour ouvre la page GitHub puis laisse l’utilisateur lancer le nouvel installateur.
+
+Le runner GitHub Windows ne fournit pas OpenGL 2.0 par défaut : le workflow configure Mesa pour exécuter le test graphique. Ce pilote de test n’est pas inclus dans les distributions de Nexus. Les événements de raccourci transportent l’état réduit observé avant le réveil natif, afin que le retour par raccourci ne masque pas immédiatement la fenêtre restaurée.
 
 ## Documentation et licence — 30 novembre 2026
 
