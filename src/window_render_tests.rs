@@ -11,6 +11,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use winit::platform::windows::EventLoopBuilderExtWindows;
 
+// Fit the 1024 × 768 desktop provided by the Windows CI runner.
+const TEST_WINDOW_SIZE: egui::Vec2 = egui::vec2(900., 700.);
+
 struct RenderCheck {
     app: App,
     outcome: Arc<Mutex<Option<std::result::Result<(), String>>>>,
@@ -35,7 +38,7 @@ impl RenderCheck {
         let logical_size = match self.stage {
             2 => egui::vec2(720., 640.),
             4 => MINI_BAR_SIZE,
-            _ => egui::vec2(1080., 760.),
+            _ => TEST_WINDOW_SIZE,
         };
         let expected = (logical_size * ctx.pixels_per_point()).round();
         ensure!(
@@ -112,7 +115,7 @@ impl RenderCheck {
                 );
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(720., 640.)));
             }
-            2 => ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1080., 760.))),
+            2 => ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(TEST_WINDOW_SIZE)),
             3 => self.app.collapse_window(ctx),
             4 => self.app.expand_window(ctx),
             5 => {
@@ -211,7 +214,7 @@ fn real_overlay_pixels_survive_minimize_restore_resize_and_mini_bar() {
             .with_decorations(false)
             .with_transparent(true)
             .with_position([20000., 20000.])
-            .with_inner_size([1080., 760.])
+            .with_inner_size(TEST_WINDOW_SIZE)
             .with_min_inner_size(MIN_WINDOW_SIZE),
         event_loop_builder: Some(Box::new(|builder| {
             builder.with_any_thread(true);
