@@ -140,14 +140,22 @@ pub fn recognize(rect: [i32; 4]) -> Result<Vec<String>> {
     }
 }
 
+pub struct HotkeyEvent {
+    pub action: u32,
+    pub was_minimized: bool,
+}
+
 pub struct Hotkeys {
     #[cfg(windows)]
-    receiver: std::sync::mpsc::Receiver<u32>,
+    receiver: std::sync::mpsc::Receiver<HotkeyEvent>,
     #[cfg(windows)]
     thread_id: u32,
 }
 impl Hotkeys {
-    pub fn new(wake_window: impl Fn() + Send + 'static) -> Self {
+    pub fn new(
+        wake_window: impl Fn() + Send + 'static,
+        is_minimized: impl Fn() -> bool + Send + 'static,
+    ) -> Self {
         #[cfg(windows)]
         {
             use windows::Win32::{
@@ -168,12 +176,21 @@ impl Hotkeys {
                     if RegisterHotKey(None, id, MOD_ALT | MOD_CONTROL | MOD_NOREPEAT, key as u32)
                         .is_err()
                     {
-                        let _ = tx.send(99);
+                        let _ = tx.send(HotkeyEvent {
+                            action: 99,
+                            was_minimized: false,
+                        });
                     }
                 }
                 while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                    if msg.message == WM_HOTKEY && tx.send(msg.wParam.0 as u32).is_ok() {
-                        wake_window();
+                    if msg.message == WM_HOTKEY {
+                        let event = HotkeyEvent {
+                            action: msg.wParam.0 as u32,
+                            was_minimized: is_minimized(),
+                        };
+                        if tx.send(event).is_ok() {
+                            wake_window();
+                        }
                     }
                 }
                 for id in [1, 2] {
@@ -187,11 +204,33 @@ impl Hotkeys {
         }
         #[cfg(not(windows))]
         {
-            let _ = wake_window;
+            let _ = (wake_window, is_minimized);
             Self {}
         }
     }
-    pub fn poll(&self) -> Vec<u32> {
+    #[cfg(test)]
+    pub(crate) fn disabled() -> Self {
+        Self {
+            #[cfg(windows)]
+            receiver: std::sync::mpsc::channel().1,
+            #[cfg(windows)]
+            thread_id: 0,
+        }
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn test_channel() -> (Self, std::sync::mpsc::Sender<HotkeyEvent>) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        (
+            Self {
+                receiver,
+                thread_id: 0,
+            },
+            sender,
+        )
+    }
+
+    pub fn poll(&self) -> Vec<HotkeyEvent> {
         #[cfg(windows)]
         {
             self.receiver.try_iter().collect()
@@ -208,6 +247,9 @@ impl Hotkeys {
 #[cfg(windows)]
 impl Drop for Hotkeys {
     fn drop(&mut self) {
+        if self.thread_id == 0 {
+            return;
+        }
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
                 self.thread_id,

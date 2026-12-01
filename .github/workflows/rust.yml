@@ -19,21 +19,44 @@ jobs:
       - run: cargo clippy --locked --no-default-features --features server --all-targets -- -D warnings
   windows:
     runs-on: windows-latest
+    env:
+      GALLIUM_DRIVER: llvmpipe
+      LIBGL_ALWAYS_SOFTWARE: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Set up software OpenGL for render tests
+        uses: ssciwr/setup-mesa-dist-win@2dfeaebfa514f74c2b8cd8d27108c31486d33e72 # v3
+        with:
+          version: '26.0.3'
+          build-type: release-msvc
+          deployment-choice: '1'
       - run: cargo test --locked --all-targets
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo build --locked --release --bins
       - shell: pwsh
         run: |
           New-Item -ItemType Directory -Path package
-          Copy-Item target/release/nexus-desktop.exe,target/release/nexus-server.exe,target/release/nexus-register-discord.exe,scripts/demo.cmd,README.md -Destination package
+          Copy-Item target/release/nexus-desktop.exe,target/release/nexus-server.exe,target/release/nexus-register-discord.exe,scripts/demo.cmd,README.md,LICENSE,CONTRIBUTING.md -Destination package
           Copy-Item docs -Destination package -Recurse
+          Compress-Archive -LiteralPath Cargo.toml,Cargo.lock,build.rs,LICENSE,README.md,CONTRIBUTING.md,src,tests,scripts,docs,assets,packaging -DestinationPath package/Nexus-RP-source.zip
       - uses: actions/upload-artifact@v4
         with:
           name: nexus-windows-prototype
           path: package/
+      - name: Set up Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress --yes
+      - name: Build Windows installer and portable ZIP
+        shell: pwsh
+        run: ./scripts/build-installer.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nexus-windows-alpha
+          path: |
+            target/alpha-release/*.zip
+            target/alpha-release/*-setup.exe
+            target/alpha-release/*.sha256

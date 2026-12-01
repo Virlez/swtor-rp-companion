@@ -1,14 +1,17 @@
 [package]
 name = "nexus-rp"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 edition = "2021"
 description = "Compagnon SWTOR RP natif : fiches communautaires et carnet privé"
+license = "GPL-3.0-only"
+repository = "https://github.com/Virlez/swtor-rp-companion"
+readme = "README.md"
 publish = false
 default-run = "nexus-desktop"
 
 [features]
 default = ["desktop", "server"]
-desktop = ["dep:eframe", "dep:rfd", "dep:directories", "dep:raw-window-handle"]
+desktop = ["dep:eframe", "dep:rfd", "dep:directories", "dep:raw-window-handle", "dep:semver"]
 server = ["dep:axum", "dep:tokio", "dep:ed25519-dalek", "dep:hex"]
 
 [dependencies]
@@ -21,6 +24,7 @@ sha2 = "0.10"
 rand = "0.8"
 unicode-normalization = "0.1"
 directories = { version = "6", optional = true }
+semver = { version = "1", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"], optional = true }
 rfd = { version = "0.15", optional = true }
@@ -31,12 +35,18 @@ hex = { version = "0.4", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = { version = "0.6", optional = true }
-windows = { version = "0.58", features = ["Foundation", "Foundation_Collections", "Media_Ocr", "Graphics_Imaging", "Storage_Streams", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_WinRT", "Win32_System_Threading"] }
+windows = { version = "0.58", features = ["Foundation", "Foundation_Collections", "Media_Ocr", "Graphics_Imaging", "Storage_Streams", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_WinRT", "Win32_System_Threading"] }
+
+[build-dependencies]
+winresource = "0.1"
 
 [dev-dependencies]
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+
+[target.'cfg(windows)'.dev-dependencies]
+winit = { version = "0.30", default-features = false }
 
 [[bin]]
 name = "nexus-desktop"

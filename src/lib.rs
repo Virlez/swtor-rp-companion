@@ -15,3 +15,7 @@ pub mod ocr;
 pub mod store;
 #[cfg(feature = "desktop")]
 pub mod theme;
+#[cfg(feature = "desktop")]
+mod updates;
+#[cfg(all(feature = "desktop", any(windows, test)))]
+mod window_state;

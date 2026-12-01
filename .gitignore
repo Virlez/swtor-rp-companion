@@ -1,6 +1,10 @@
 /target/
+/package/
 /data/
-/.env
+.env
+.env.*
+!.env.example
+/settings.json
 *.sqlite*
 private-export*.json
 *.log
