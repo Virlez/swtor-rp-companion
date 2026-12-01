@@ -8,6 +8,10 @@ fn main() -> eframe::Result<()> {
     };
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../../assets/nexus.png"))
+                    .expect("Icône Nexus invalide"),
+            )
             .with_transparent(true)
             .with_decorations(false)
             .with_inner_size([1080., 760.])

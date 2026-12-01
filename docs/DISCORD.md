@@ -1,5 +1,11 @@
 # Connecter un serveur Discord de test
 
+Ce guide concerne le prototype communautaire. Dans l’alpha locale `0.1.0-alpha.1`, Discord, les fiches publiques, les scènes et les lieux sont désactivés et marqués **Soon**. Lancer explicitement le client de développement avec :
+
+```sh
+cargo run --locked --bin nexus-desktop -- --community
+```
+
 Le service reçoit les interactions HTTP officielles de Discord. Il n’ouvre pas de connexion Gateway et ne lit pas les salons.
 
 1. Créer une application dans le [Discord Developer Portal](https://discord.com/developers/applications).
@@ -17,7 +23,12 @@ NEXUS_BIND=127.0.0.1:8765
 NEXUS_DB=data/community.sqlite
 ```
 
-5. Lancer `nexus-server` derrière un reverse proxy HTTPS. N’exposer que le service communautaire, jamais les fichiers SQLite. Pour un essai local, un tunnel HTTPS vers `127.0.0.1:8765` convient.
+5. Lancer `nexus-server` derrière un reverse proxy HTTPS. N’exposer que le service communautaire, jamais les fichiers SQLite. Pour un essai local, un tunnel HTTPS vers `127.0.0.1:8765` convient. Depuis les sources, dans le terminal où les variables sont définies :
+
+   ```sh
+   cargo run --locked --no-default-features --features server --bin nexus-server
+   ```
+
 6. Définir **Interactions Endpoint URL** sur `https://votre-service/discord/interactions`. Le service répond au PING signé.
 7. Enregistrer les commandes sur le serveur :
 
@@ -26,6 +37,8 @@ cargo run --locked --no-default-features --features server --bin nexus-register-
 ```
 
 Cette opération remplace les commandes de **cette application** dans **ce serveur** ; utiliser une application dédiée au prototype. Le jeton de bot est nécessaire uniquement pour cet enregistrement, pas pour traiter les interactions signées.
+
+Dans Discord, utiliser `/lier`, puis saisir le code privé et l’adresse du service dans **Options → Paramètres…** du client `--community`. Les profils de l’alpha, de la démo et du client communautaire sont distincts : les carnets locaux de l’alpha ne sont pas synchronisés avec ce service.
 
 ## Commandes
 

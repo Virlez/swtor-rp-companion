@@ -191,6 +191,16 @@ impl Hotkeys {
             Self {}
         }
     }
+    #[cfg(test)]
+    pub(crate) fn disabled() -> Self {
+        Self {
+            #[cfg(windows)]
+            receiver: std::sync::mpsc::channel().1,
+            #[cfg(windows)]
+            thread_id: 0,
+        }
+    }
+
     pub fn poll(&self) -> Vec<u32> {
         #[cfg(windows)]
         {
@@ -208,6 +218,9 @@ impl Hotkeys {
 #[cfg(windows)]
 impl Drop for Hotkeys {
     fn drop(&mut self) {
+        if self.thread_id == 0 {
+            return;
+        }
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
                 self.thread_id,

@@ -1,11 +1,15 @@
-use crate::{event_notes::EventNotes, model::*, notebook::Notebook, store::Store, theme};
+use crate::{event_notes::EventNotes, model::*, notebook::Notebook, store::Store, theme, updates};
 use anyhow::{ensure, Context, Result};
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -50,6 +54,8 @@ struct Config {
     appearance: theme::Appearance,
     #[serde(default)]
     window_positions: WindowPositions,
+    #[serde(default)]
+    updates: updates::Preferences,
 }
 
 fn load_config(dir: &Path) -> Config {
@@ -242,6 +248,15 @@ impl OverlayWindow {
         #[cfg(not(windows))]
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.request_repaint();
+    }
+
+    fn is_minimized(self, _ctx: &egui::Context) -> bool {
+        #[cfg(windows)]
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::IsIconic(self.hwnd()).as_bool()
+        }
+        #[cfg(not(windows))]
+        _ctx.input(|input| input.viewport().minimized.unwrap_or(false))
     }
 
     #[cfg(windows)]
@@ -469,19 +484,27 @@ pub struct App {
     hidden: bool,
     initialize_window: bool,
     window: OverlayWindow,
+    updates: updates::Checker,
+    #[cfg(windows)]
+    window_hook: crate::window_state::WindowHook,
     #[cfg(windows)]
     window_region: Option<[i32; 5]>,
     #[cfg(windows)]
     resume_opacity_at: Option<std::time::Instant>,
     hotkeys: crate::ocr::Hotkeys,
+    wake_from_minimized: Arc<AtomicBool>,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, mode: LaunchMode) -> Result<Self> {
         let dirs = directories::ProjectDirs::from("fr", "NexusRP", "NexusRP")
             .context("Dossier utilisateur introuvable")?;
+        Self::new_at(cc, mode, dirs.data_local_dir())
+    }
+
+    fn new_at(cc: &eframe::CreationContext<'_>, mode: LaunchMode, root: &Path) -> Result<Self> {
         let alpha = mode == LaunchMode::Alpha;
-        let dir = profile_directory(dirs.data_local_dir(), mode);
+        let dir = profile_directory(root, mode);
         std::fs::create_dir_all(&dir)?;
         let mut config = load_config(&dir);
         if alpha {
@@ -524,6 +547,9 @@ impl App {
             .map(|r| r.map(|v| v.to_string()).join(", "))
             .unwrap_or_default();
         let window = OverlayWindow::new(cc)?;
+        #[cfg(windows)]
+        let window_hook = crate::window_state::WindowHook::install(window.hwnd(), &cc.egui_ctx)
+            .context("Impossible de suivre les changements de la fenêtre Windows")?;
         let pending_window_position = config.window_positions.main;
         let ocr_setup = (alpha
             && cfg!(windows)
@@ -534,7 +560,20 @@ impl App {
         } else {
             OcrSubject::Player
         });
-        let ctx = cc.egui_ctx.clone();
+        let wake_from_minimized = Arc::new(AtomicBool::new(false));
+        #[cfg(not(test))]
+        let minimized_on_wakeup = wake_from_minimized.clone();
+        #[cfg(not(test))]
+        let hotkeys = {
+            let ctx = cc.egui_ctx.clone();
+            crate::ocr::Hotkeys::new(move || {
+                // Native wakeup restores the window before egui sees the queued hotkey.
+                minimized_on_wakeup.fetch_or(window.is_minimized(&ctx), Ordering::Relaxed);
+                window.reveal(&ctx);
+            })
+        };
+        #[cfg(test)]
+        let hotkeys = crate::ocr::Hotkeys::disabled();
         let mut this = Self {
             alpha,
             service_url: config.url.clone(),
@@ -580,14 +619,21 @@ impl App {
             hidden: false,
             initialize_window: true,
             window,
+            updates: updates::Checker::default(),
+            #[cfg(windows)]
+            window_hook,
             #[cfg(windows)]
             window_region: None,
             #[cfg(windows)]
             resume_opacity_at: None,
-            hotkeys: crate::ocr::Hotkeys::new(move || window.reveal(&ctx)),
+            hotkeys,
+            wake_from_minimized,
         };
         if !alpha && (mode == LaunchMode::Demo || !this.client.token.is_empty()) {
             this.refresh(&cc.egui_ctx);
+        }
+        if this.config.updates.check_on_startup {
+            this.updates.start(&cc.egui_ctx);
         }
         Ok(this)
     }
@@ -736,6 +782,7 @@ impl App {
                     ocr_setup_complete: self.config.ocr_setup_complete,
                     appearance: self.config.appearance,
                     window_positions: self.config.window_positions,
+                    updates: self.config.updates.clone(),
                     ..Default::default()
                 };
                 self.target = None;
@@ -1588,6 +1635,8 @@ impl App {
             self.opacity_control(ui, ctx);
             ui.small("Diminue l’opacité pour voir le jeu derrière l’overlay.");
             ui.separator();
+            self.updates_controls(ui, ctx);
+            ui.separator();
             ui.strong("Zone OCR · nom de la cible");
             ui.label("Place un cadre directement sur le nom en jeu, puis ajuste-le à la souris.");
             let label=if self.config.rect.is_some(){"Déplacer / redimensionner la zone"}else{"Configurer la zone à la souris"};
@@ -2001,6 +2050,18 @@ impl App {
                         self.ocr_setup = Some(OcrSubject::Player);
                         ui.close_menu();
                     }
+                    ui.separator();
+                    if ui
+                        .add_enabled(
+                            !matches!(self.updates.state, updates::CheckState::Checking),
+                            egui::Button::new("Vérifier les mises à jour…"),
+                        )
+                        .clicked()
+                    {
+                        self.updates.start(ctx);
+                        self.settings = true;
+                        ui.close_menu();
+                    }
                     if ui
                         .button("Paramètres…")
                         .on_hover_text("Connexion Discord, apparence et zone OCR")
@@ -2081,6 +2142,7 @@ impl App {
                 self.titlebar(&mut header, ctx);
                 header.add_space(6.);
                 self.navigation(&mut header, ctx);
+                self.update_banner(&mut header);
                 header.add_space(4.);
                 header.separator();
                 let page_top = header.cursor().top();
@@ -2180,6 +2242,80 @@ impl App {
             });
     }
 
+    fn updates_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.strong("Mises à jour de Nexus");
+        ui.label(format!("Version installée : {}", updates::CURRENT_VERSION));
+        if ui
+            .checkbox(
+                &mut self.config.updates.check_on_startup,
+                "Vérifier au démarrage",
+            )
+            .changed()
+        {
+            if let Err(error) = self.persist() {
+                self.status =
+                    format!("Impossible d’enregistrer le réglage des mises à jour : {error}");
+            }
+        }
+        if ui
+            .add_enabled(
+                !matches!(self.updates.state, updates::CheckState::Checking),
+                egui::Button::new("Vérifier maintenant"),
+            )
+            .clicked()
+        {
+            self.updates.start(ctx);
+        }
+        match &self.updates.state {
+            updates::CheckState::Idle => {
+                ui.weak("Aucune vérification effectuée.");
+            }
+            updates::CheckState::Checking => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Recherche d’une nouvelle version…");
+                });
+            }
+            updates::CheckState::Current => {
+                ui.label("Aucune version plus récente disponible pour Windows.");
+            }
+            updates::CheckState::Available(update) => {
+                ui.label(format!("Nexus {} est disponible.", update.version));
+                ui.hyperlink_to("Voir la mise à jour et télécharger", &update.release_url);
+                ui.small("Ferme Nexus puis lance le nouvel installateur. Tes carnets et réglages seront conservés.");
+            }
+            updates::CheckState::Failed(error) => {
+                ui.label(error);
+            }
+        }
+        ui.small("La vérification contacte GitHub. Aucun carnet ni réglage n’est envoyé.");
+    }
+
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        if self.updates.dismissed {
+            return;
+        }
+        let updates::CheckState::Available(update) = &self.updates.state else {
+            return;
+        };
+        egui::Frame::NONE
+            .fill(theme::TEAL.gamma_multiply(0.10))
+            .corner_radius(8)
+            .inner_margin(10)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("Nexus {} est disponible", update.version))
+                            .color(theme::TEAL),
+                    );
+                    ui.hyperlink_to("Voir la mise à jour", &update.release_url);
+                    if ui.button("Plus tard").clicked() {
+                        self.updates.dismissed = true;
+                    }
+                });
+            });
+    }
+
     fn opacity_control(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut mode_changed = false;
         if cfg!(windows) {
@@ -2227,8 +2363,38 @@ impl App {
             let delay = Duration::from_millis(150);
             self.set_window_opacity(_ctx, None);
             self.resume_opacity_at = Some(std::time::Instant::now() + delay);
+            _ctx.request_repaint();
             _ctx.request_repaint_after(delay);
         }
+    }
+
+    #[cfg(windows)]
+    fn refresh_window_surface(&mut self, ctx: &egui::Context) -> bool {
+        match self.window_hook.begin_frame() {
+            crate::window_state::FrameAction::Suspended => return false,
+            crate::window_state::FrameAction::Refresh => {
+                self.window_region = None;
+                self.prepare_viewport_resize(ctx);
+            }
+            crate::window_state::FrameAction::Stable => {}
+        }
+        if let Err(error) = self
+            .window
+            .clip_to_client(ctx.pixels_per_point(), &mut self.window_region)
+        {
+            self.status = error.to_string();
+        }
+        match self
+            .resume_opacity_at
+            .and_then(|when| when.checked_duration_since(Instant::now()))
+        {
+            Some(remaining) => ctx.request_repaint_after(remaining),
+            None => {
+                self.resume_opacity_at = None;
+                self.set_window_opacity(ctx, self.config.appearance.windows_opacity());
+            }
+        }
+        true
     }
 
     fn finish_ocr_setup(&mut self) {
@@ -2464,36 +2630,21 @@ impl App {
     }
 }
 
+#[cfg(all(test, windows))]
+#[path = "window_render_tests.rs"]
+mod render_tests;
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        #[cfg(windows)]
-        if let Err(error) = self
-            .window
-            .clip_to_client(ctx.pixels_per_point(), &mut self.window_region)
-        {
-            self.status = error.to_string();
-        }
-        #[cfg(windows)]
-        match self
-            .resume_opacity_at
-            .and_then(|when| when.checked_duration_since(std::time::Instant::now()))
-        {
-            Some(remaining) => ctx.request_repaint_after(remaining),
-            None => {
-                self.resume_opacity_at = None;
-                self.set_window_opacity(ctx, self.config.appearance.windows_opacity());
-            }
-        }
+        self.updates.poll();
         if self.initialize_window {
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                 egui::WindowLevel::AlwaysOnTop,
             ));
             self.initialize_window = false;
         }
-        #[cfg(windows)]
-        self.update_window_drag(ctx);
-        self.update_window_position(ctx);
         self.poll(ctx);
+        let wake_from_minimized = self.wake_from_minimized.swap(false, Ordering::Relaxed);
         for event in self.hotkeys.poll() {
             match event {
                 1 if self.calibration.is_none()
@@ -2506,7 +2657,11 @@ impl eframe::App for App {
                     && self.quit_confirmation.is_none()
                     && self.ocr_setup.is_none() =>
                 {
-                    if self.hidden || self.mini_bar.is_some() {
+                    if self.hidden
+                        || self.mini_bar.is_some()
+                        || wake_from_minimized
+                        || self.window.is_minimized(ctx)
+                    {
                         self.hidden = false;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                         // The native wakeup displays the window before egui can paint it again.
@@ -2526,16 +2681,24 @@ impl eframe::App for App {
                 _ => {}
             }
         }
-        if self.calibration.is_some() {
-            self.calibration_ui(ctx);
-            return;
-        }
         if ctx.input(|i| i.viewport().close_requested()) && !self.save_before_quit() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.event_notes.error.is_some() {
                 self.expand_window(ctx);
                 self.tab = EVENT_NOTES_TAB;
             }
+        }
+        // Keep OCR results, restore shortcuts and saving/closing operational while minimized.
+        #[cfg(windows)]
+        if !self.refresh_window_surface(ctx) {
+            return;
+        }
+        #[cfg(windows)]
+        self.update_window_drag(ctx);
+        self.update_window_position(ctx);
+        if self.calibration.is_some() {
+            self.calibration_ui(ctx);
+            return;
         }
         if self.mini_bar.is_some() {
             self.mini_bar_ui(ctx);
