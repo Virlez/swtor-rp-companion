@@ -70,3 +70,11 @@ Avant les mesures, vérifier le réglage visuel : ouvrir le cadre, le déplacer 
 Utiliser une même scène et les mêmes réglages graphiques pour comparer : SWTOR seul, application au repos, fenêtre masquée, lecture OCR répétée. Relever FPS moyen et minima, RSS du processus, CPU au repos, délai OCR à froid puis à chaud. Faire plusieurs essais sur une configuration modeste et une configuration confortable.
 
 Le but est de décider sur mesures si l’approche reste acceptable pour la communauté ; aucune limite de RAM ou de perte de FPS n’a encore été contractualisée. La compilation réussie et les tests métier ne valident pas le comportement du jeu ou de Windows.
+
+## Pilote multicommunautaire
+
+Utiliser des données fictives et des serveurs de test. Suivre [le guide opérateur](HEBERGEMENT.md). Tester l’alpha locale et la démo avant de passer à `--community`.
+
+- Sous Windows, saisir un brouillon dans le carnet de A, changer pour B sur le même hôte, puis pour une instance personnalisée. Vérifier l’hôte et le nom affichés, le retour au bon carnet, la conservation des profils locaux et l’absence de fiche publique au redémarrage. Vérifier aussi les raccourcis, la confirmation OCR et la mini-barre pendant un rafraîchissement.
+- Dans Discord, vérifier le PING, le refus des MP et d’une guilde inconnue, puis la création par formulaire et la recherche du même personnage dans A et B. Ouvrir un formulaire de lieu, retirer le rôle et vérifier le refus à la soumission. Masquer dans A, actualiser les deux clients et contrôler les présences. Rétablir avec l’identifiant. Révoquer dans A et vérifier que le code et la session de B restent valides.
+- Sur Railway, inspecter le montage réellement utilisé, les droits du processus, le HTTPS et le contrôle de santé. Redéployer avec le même volume puis restaurer une sauvegarde dans une instance isolée. Vérifier les comptes et les données de chacune des guildes. Ne jamais copier le carnet local vers le volume.

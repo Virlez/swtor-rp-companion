@@ -33,9 +33,14 @@ struct WindowPositions {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Config {
     url: String,
-    token: String,
+    #[serde(skip)]
+    guild: String,
+    #[serde(skip)]
+    community: String,
     active: String,
+    #[serde(skip)]
     user: Identity,
+    #[serde(skip)]
     characters: Vec<Character>,
     rect: Option<[i32; 4]>,
     #[serde(default)]
@@ -84,7 +89,43 @@ struct Client {
     token: String,
     demo: Option<Store>,
 }
+const SHARED: &str = match option_env!("NEXUS_SHARED_URL") {
+    Some(url) => url,
+    None => "",
+};
+const EXPIRED: &str = "Session terminée, relance /lier";
+fn origin(raw: &str) -> Result<String> {
+    let url = reqwest::Url::parse(raw).context("Adresse du service invalide")?;
+    ensure!(
+        url.scheme() == "https"
+            || (url.scheme() == "http"
+                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))),
+        "HTTPS requis pour un service distant"
+    );
+    ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.host_str().is_some(),
+        "Adresse invalide"
+    );
+
+    Ok(url.origin().ascii_serialization())
+}
 impl Client {
+    fn snapshot(&self) -> Result<Value> {
+        let get = |path| self.call("GET", path, Value::Null);
+        let user = get("/me")?;
+        let mine = if self.demo.is_some() {
+            get("/characters")?
+        } else {
+            get("/characters/mine")?
+        };
+        Ok(json!({"user":user,"characters":mine,"scenes":get("/scenes")?,"places":get("/places")?}))
+    }
+
     fn call(&self, method: &str, path: &str, data: Value) -> Result<Value> {
         if let Some(s) = &self.demo {
             let uid = "demo";
@@ -126,27 +167,19 @@ impl Client {
             };
         }
         ensure!(self.online, "Fonction communautaire · Soon");
-        let url = reqwest::Url::parse(&self.url).context("Adresse du service invalide")?;
+        let origin = origin(&self.url)?;
         ensure!(
-            url.scheme() == "https"
-                || (url.scheme() == "http"
-                    && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))),
-            "HTTPS requis pour un service distant"
-        );
-        ensure!(
-            url.username().is_empty() && url.password().is_none(),
-            "Adresse invalide"
+            !self.token.is_empty() || path == "/auth/redeem",
+            "Utilise /lier pour te connecter"
         );
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(12))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        let mut request = client
-            .request(
-                method.parse()?,
-                format!("{}{}", self.url.trim_end_matches('/'), path),
-            )
-            .bearer_auth(&self.token);
+        let mut request = client.request(method.parse()?, format!("{origin}{path}"));
+        if !self.token.is_empty() && path != "/auth/redeem" {
+            request = request.bearer_auth(&self.token);
+        }
         if !data.is_null() {
             request = request.json(&data);
         }
@@ -154,6 +187,9 @@ impl Client {
             .send()
             .context("Service inaccessible ; le carnet local reste disponible")?;
         let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            anyhow::bail!(EXPIRED)
+        }
         let body = response.text()?;
         if !status.is_success() {
             let v: Value = serde_json::from_str(&body).unwrap_or_default();
@@ -177,6 +213,8 @@ enum Job {
     Mutation,
     Scene,
     Login(String),
+    Directory(u32, String),
+    Detail(String),
     Ocr(OcrSubject),
 }
 
@@ -463,6 +501,10 @@ pub struct App {
     settings: bool,
     code: String,
     service_url: String,
+    shared: bool,
+    expires: i64,
+    directory: Vec<Character>,
+    page: u32,
     rect_text: String,
     calibration: Option<(OcrSubject, crate::calibration::Calibration)>,
     ocr_setup: Option<OcrSubject>,
@@ -501,8 +543,14 @@ impl App {
         let alpha = mode == LaunchMode::Alpha;
         let dir = profile_directory(root, mode);
         std::fs::create_dir_all(&dir)?;
-        let mut config = load_config(&dir);
-        if alpha {
+        let settings = dir.join("settings.json");
+        let mut config = if mode == LaunchMode::Community && settings.try_exists()? {
+            serde_json::from_slice(&std::fs::read(&settings)?)
+                .context("Réglages illisibles, profil conservé")?
+        } else {
+            load_config(&dir)
+        };
+        if mode != LaunchMode::Demo {
             config.characters.clear();
             config.user = Identity::default();
             if !config
@@ -516,8 +564,6 @@ impl App {
                     .map(|character| character.id.clone())
                     .unwrap_or_default();
             }
-        } else if config.url.is_empty() {
-            config.url = "http://127.0.0.1:8765".into();
         }
         let store = if mode == LaunchMode::Demo {
             let s = Store::new(dir.join("demo.sqlite"))?;
@@ -529,7 +575,7 @@ impl App {
         let client = Client {
             online: !alpha,
             url: config.url.clone(),
-            token: config.token.clone(),
+            token: String::new(),
             demo: store,
         };
         let book = Notebook::new(dir.join("private.sqlite"))?;
@@ -569,6 +615,10 @@ impl App {
         let mut this = Self {
             alpha,
             service_url: config.url.clone(),
+            shared: true,
+            expires: 0,
+            directory: vec![],
+            page: 0,
             dir,
             config,
             client,
@@ -620,7 +670,17 @@ impl App {
             resume_opacity_at: None,
             hotkeys,
         };
-        if !alpha && (mode == LaunchMode::Demo || !this.client.token.is_empty()) {
+        if mode == LaunchMode::Community {
+            let backup = this.dir.join("settings.pre-communities.json");
+            if settings.exists() && !backup.exists() {
+                let old: Value = serde_json::from_slice(&std::fs::read(&settings)?)?;
+                if old.get("token").is_some() || old.get("characters").is_some() {
+                    std::fs::copy(settings, backup)?;
+                }
+            }
+            this.persist()?;
+        }
+        if mode == LaunchMode::Demo {
             this.refresh(&cc.egui_ctx);
         }
         if this.config.updates.check_on_startup {
@@ -629,17 +689,20 @@ impl App {
         Ok(this)
     }
     fn persist(&self) -> Result<()> {
-        std::fs::write(
-            self.dir.join("settings.json"),
-            serde_json::to_vec_pretty(&self.config)?,
-        )?;
+        let mut settings = json!(self.config);
+        if self.client.online && self.client.demo.is_none() && !self.is_local_active() {
+            settings["active"] = Value::String(String::new());
+        }
+        let tmp = self.dir.join("settings.json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&settings)?)?;
+        std::fs::rename(tmp, self.dir.join("settings.json"))?;
         Ok(())
     }
     fn save_note(&mut self) -> bool {
         if !self.dirty {
             return true;
         }
-        if self.config.active.is_empty() {
+        if self.note.observer.is_empty() {
             self.status = "Choisis ton personnage actif avant de remplir le carnet.".into();
             return false;
         }
@@ -687,7 +750,128 @@ impl App {
             return;
         }
         let c = self.client.clone();
-        self.work(ctx,Job::Refresh,move||Ok(json!({"user":c.call("GET","/me",Value::Null)?,"characters":c.call("GET","/characters",Value::Null)?,"scenes":c.call("GET","/scenes",Value::Null)?,"places":c.call("GET","/places",Value::Null)?})))
+        if !self.client.token.is_empty() {
+            self.directory.clear();
+            self.scene = None;
+            if let Some(t) = &self.target {
+                self.target = Some(refreshed_target(&[], t));
+            }
+        }
+        self.work(ctx, Job::Refresh, move || c.snapshot())
+    }
+    fn disconnect(&mut self, ctx: &egui::Context) -> bool {
+        let saved = self.save_note();
+        self.event_notes.save_pending(&self.book);
+        // Les anciens producteurs ne peuvent plus alimenter cette session.
+        (self.tx, self.rx) = mpsc::channel();
+        self.busy = false;
+        if self.hidden {
+            self.hidden = false;
+            self.window.reveal(ctx);
+        }
+        if !self.client.token.is_empty() {
+            let old = self.client.clone();
+            std::thread::spawn(move || {
+                let _ = old.call("POST", "/auth/logout", Value::Null);
+            });
+        }
+        self.client.token.clear();
+        self.expires = 0;
+        self.config.characters.clear();
+        self.config.user = Identity::default();
+        self.config.guild.clear();
+        self.config.community.clear();
+        if !self.is_local_active() {
+            self.config.active.clear();
+        }
+        self.directory.clear();
+        self.query.clear();
+        self.page = 0;
+        self.scene = None;
+        self.scenes.clear();
+        self.places.clear();
+        self.ocr_name = None;
+        self.player_form = None;
+        if !matches!(self.editor, Some(Editor::Private(_))) {
+            self.editor = None;
+        }
+        if saved {
+            self.target = None;
+            self.note = PrivateEntry::default();
+        } else if let Some(t) = &self.target {
+            self.target = Some(refreshed_target(&[], t));
+        }
+        self.code.clear();
+        if saved {
+            self.status = EXPIRED.into();
+        }
+        if let Err(e) = self.persist() {
+            self.status = e.to_string();
+        }
+        saved
+    }
+    fn login(&mut self, ctx: &egui::Context, url: String) {
+        if !self.save_before_quit() {
+            return;
+        }
+        if matches!(self.editor, Some(Editor::Private(_))) {
+            self.status = "Termine la fiche privée avant de changer de communauté.".into();
+            return;
+        }
+        let code = self.code.trim().to_owned();
+        let previous = self.client.clone();
+        self.client.token.clear();
+        self.disconnect(ctx);
+        self.work(ctx, Job::Login(url.clone()), move || {
+            if !previous.token.is_empty() {
+                let _ = previous.call("POST", "/auth/logout", Value::Null);
+            }
+            let mut c = Client {
+                online: true,
+                url: origin(&url)?,
+                token: String::new(),
+                demo: None,
+            };
+            let session = c.call("POST", "/auth/redeem", json!({"code":code}))?;
+            c.token = session["token"]
+                .as_str()
+                .context("Session manquante")?
+                .into();
+            let mut v = c.snapshot()?;
+            ensure!(
+                v["user"]["guild"] == session["guild"],
+                "Communauté incohérente"
+            );
+            v["session"] = session;
+            Ok(v)
+        });
+    }
+    fn search(&mut self, ctx: &egui::Context, page: u32) {
+        let c = self.client.clone();
+        let query = self.query.clone();
+        self.work(ctx, Job::Directory(page, query.clone()), move || {
+            let mut url = reqwest::Url::parse(&c.url)?;
+            url.query_pairs_mut()
+                .append_pair("q", &query)
+                .append_pair("page", &page.to_string());
+            let path = format!("/characters?{}", url.query().unwrap_or_default());
+            c.call("GET", &path, Value::Null)
+        });
+    }
+    fn open_public(&mut self, ctx: &egui::Context, character: Character) {
+        if self.client.token.is_empty() || character.id.is_empty() {
+            self.select(character);
+            return;
+        }
+        if self.busy || !self.save_note() {
+            return;
+        }
+        let id = character.id.clone();
+        self.select(refreshed_target(&[], &character));
+        let c = self.client.clone();
+        self.work(ctx, Job::Detail(id.clone()), move || {
+            c.call("GET", &format!("/characters/{id}"), Value::Null)
+        });
     }
     fn mutate(&mut self, ctx: &egui::Context, method: &str, path: String, data: Value) {
         let c = self.client.clone();
@@ -695,6 +879,14 @@ impl App {
         self.work(ctx, Job::Mutation, move || c.call(&method, &path, data));
     }
     fn poll(&mut self, ctx: &egui::Context) {
+        if self.expires > 0 {
+            let left = self.expires - crate::store::now();
+            if left <= 0 {
+                self.disconnect(ctx);
+                return;
+            }
+            ctx.request_repaint_after(Duration::from_secs(left.min(86400) as u64));
+        }
         while let Ok((job, result)) = self.rx.try_recv() {
             self.busy = false;
             if matches!(job, Job::Ocr(_)) {
@@ -707,13 +899,45 @@ impl App {
             }
             let result = result.and_then(|v| self.received(ctx, job, v).map_err(|e| e.to_string()));
             if let Err(e) = result {
+                if e == EXPIRED {
+                    self.disconnect(ctx);
+                }
                 self.status = e;
             }
         }
     }
     fn received(&mut self, ctx: &egui::Context, job: Job, v: Value) -> Result<()> {
         match job {
+            Job::Directory(page, query) => {
+                if query != self.query {
+                    self.status.clear();
+                    return Ok(());
+                }
+                self.directory = serde_json::from_value(v)?;
+                self.page = page;
+                self.status = "Annuaire actualisé".into();
+            }
+            Job::Detail(id) => {
+                let c: Character = serde_json::from_value(v)?;
+                if self
+                    .target
+                    .as_ref()
+                    .is_some_and(|t| t.name == c.name && t.server == c.server)
+                    && c.id == id
+                {
+                    self.target = Some(c);
+                    self.status = "Fiche actualisée".into();
+                }
+            }
             Job::Refresh => {
+                if self.client.demo.is_none() {
+                    ensure!(
+                        v["user"]["guild"] == self.config.guild,
+                        "Communauté incohérente"
+                    );
+                    self.scene = None;
+                    self.directory.clear();
+                }
                 self.config.user = serde_json::from_value(v["user"].clone())?;
                 self.config.characters = serde_json::from_value(v["characters"].clone())?;
                 self.scenes = serde_json::from_value(v["scenes"].clone())?;
@@ -731,7 +955,14 @@ impl App {
                     self.load_note()?;
                 }
                 if let Some(target) = &self.target {
-                    self.target = Some(refreshed_target(&self.config.characters, target));
+                    self.target = Some(refreshed_target(
+                        if self.client.demo.is_some() {
+                            &self.config.characters
+                        } else {
+                            &[]
+                        },
+                        target,
+                    ));
                 }
                 self.persist()?;
                 self.status = format!(
@@ -752,39 +983,33 @@ impl App {
                 if !self.save_note() {
                     return Ok(());
                 }
-                self.client = Client {
-                    online: true,
-                    url: url.clone(),
-                    token: v["token"].as_str().context("Session manquante")?.into(),
-                    demo: None,
-                };
-                self.config = Config {
-                    url,
-                    token: self.client.token.clone(),
-                    active: if self.is_local_active() {
-                        self.config.active.clone()
-                    } else {
-                        String::new()
-                    },
-                    rect: self.config.rect,
-                    player_rect: self.config.player_rect,
-                    local_characters: std::mem::take(&mut self.config.local_characters),
-                    demo_without_examples: self.config.demo_without_examples,
-                    ocr_setup_complete: self.config.ocr_setup_complete,
-                    appearance: self.config.appearance,
-                    window_positions: self.config.window_positions,
-                    updates: self.config.updates.clone(),
-                    ..Default::default()
-                };
-                self.target = None;
-                self.note = PrivateEntry::default();
-                self.scenes.clear();
-                self.places.clear();
-                self.scene = None;
-                self.code.clear();
+                let guild = v["user"]["guild"].as_str().context("Guilde absente")?;
+                let name = v["user"]["community"].as_str().context("Nom absent")?;
+                let expires = v["session"]["expires"]
+                    .as_i64()
+                    .context("Expiration absente")?;
+                ensure!(
+                    expires > crate::store::now() && !guild.is_empty(),
+                    "Session invalide"
+                );
+                self.disconnect(ctx);
+                self.client.url = origin(&url)?;
+                self.client.token = v["session"]["token"]
+                    .as_str()
+                    .context("Session absente")?
+                    .into();
+                self.expires = expires;
+                ctx.request_repaint_after(Duration::from_secs(
+                    (expires - crate::store::now()).clamp(0, 86400) as u64,
+                ));
+                self.config.url = self.client.url.clone();
+                self.config.guild = guild.into();
+                self.config.community = name.into();
                 self.settings = false;
-                self.persist()?;
-                self.refresh(ctx);
+                if let Err(e) = self.received(ctx, Job::Refresh, v) {
+                    self.disconnect(ctx);
+                    return Err(e);
+                }
             }
             Job::Ocr(subject) => {
                 let name = v
@@ -812,16 +1037,16 @@ impl App {
         if self.is_local_active() {
             return self.config.active.clone();
         }
-        format!(
-            "{}|{}|{}",
-            if self.client.demo.is_some() {
-                "demo"
-            } else {
-                &self.client.url
-            },
+        if self.client.demo.is_some() {
+            return format!("demo|{}|{}", self.config.user.id, self.config.active);
+        }
+        json!([
+            self.client.url,
+            self.config.guild,
             self.config.user.id,
             self.config.active
-        )
+        ])
+        .to_string()
     }
     fn load_note(&mut self) -> Result<()> {
         self.note = self.read_note()?;
@@ -1060,12 +1285,38 @@ impl App {
         theme::card().inner_margin(12).show(ui, |ui| {
             ui.set_width(width - 26.);
             theme::caption(ui, "ANNUAIRE");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Rechercher un nom…")
-                    .desired_width(f32::INFINITY),
-            );
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.query)
+                        .hint_text("Rechercher un nom…")
+                        .desired_width(f32::INFINITY),
+                )
+                .changed()
+            {
+                self.page = 0;
+                self.directory.clear();
+            }
             let mut targets = self.config.characters.clone();
+            if !self.client.token.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Rechercher").clicked() {
+                        self.search(ui.ctx(), 0);
+                    }
+                    if self.page > 0 && ui.button("‹").clicked() {
+                        self.search(ui.ctx(), self.page - 1);
+                    }
+                    ui.label(format!("{}", self.page + 1));
+                    if self.directory.len() == 25 && ui.button("›").clicked() {
+                        self.search(ui.ctx(), self.page + 1);
+                    }
+                });
+                targets.extend(
+                    self.directory
+                        .iter()
+                        .filter(|c| c.owner != self.config.user.id)
+                        .cloned(),
+                );
+            }
             for entry in self.book.entries(&self.observer()).unwrap_or_default() {
                 if !targets.iter().any(|c| {
                     key(&c.name) == key(&entry.name) && key(&c.server) == key(&entry.server)
@@ -1082,7 +1333,15 @@ impl App {
             let mut count = 0;
             egui::ScrollArea::vertical()
                 .id_salt("people")
-                .max_height((height - 148.).max(24.))
+                .max_height(
+                    (height
+                        - if self.client.token.is_empty() {
+                            148.
+                        } else {
+                            190.
+                        })
+                    .max(24.),
+                )
                 .min_scrolled_height(24.)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -1146,7 +1405,7 @@ impl App {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                         if response.clicked() {
-                            self.select(c);
+                            self.open_public(ui.ctx(), c);
                         }
                     }
                     if count == 0 {
@@ -1440,7 +1699,7 @@ impl App {
                                 .find(|p| p.id == character.id)
                                 .cloned()
                                 .unwrap_or(character.clone());
-                            self.select(public);
+                            self.open_public(ctx, public);
                             self.tab = 0;
                         }
                     }
@@ -1610,15 +1869,25 @@ impl App {
         egui::Window::new("Paramètres").open(&mut open).default_width(520.).vscroll(true).show(ctx,|ui|{
             if self.alpha {
                 ui.add_enabled(false, egui::Button::new("Connexion Discord · Soon"));
-            } else {
-                ui.label("Service communautaire (HTTPS hors localhost)");
-                ui.text_edit_singleline(&mut self.service_url);
+            } else if self.client.demo.is_none(){
+                if !self.client.token.is_empty(){
+                    ui.strong(format!("{} · {}",self.config.community,self.client.url));
+                    if ui.button("Déconnexion").clicked(){self.disconnect(ctx);}
+                }
+                ui.radio_value(&mut self.shared,true,"Nexus partagé");
+                ui.radio_value(&mut self.shared,false,"Serveur personnalisé");
+                if self.shared{
+                    if SHARED.is_empty(){ui.label("Le service partagé reste à configurer.");}
+                    else{ui.label(SHARED);}
+                }else{
+                    ui.label("Adresse HTTPS (HTTP sur boucle locale uniquement)");
+                    ui.text_edit_singleline(&mut self.service_url);
+                }
+                let url=if self.shared{SHARED}else{self.service_url.trim()}.to_owned();
                 ui.label("Code privé reçu avec /lier sur Discord");
                 ui.add(egui::TextEdit::singleline(&mut self.code).password(true));
-                if ui.add_enabled(!self.busy&&!self.code.trim().is_empty(),egui::Button::new("Lier Discord")).clicked(){
-                    let c=Client{online:true,url:self.service_url.trim().into(),token:String::new(),demo:None};
-                    let code=self.code.trim().to_owned();let url=c.url.clone();
-                    self.work(ctx,Job::Login(url),move||c.call("POST","/auth/redeem",json!({"code":code})));
+                if ui.add_enabled(!self.code.trim().is_empty() && origin(&url).is_ok(),egui::Button::new("Lier Discord")).clicked(){
+                    self.login(ctx,url);
                 }
             }
             ui.separator();
@@ -1823,7 +2092,7 @@ impl App {
                             server: entry.server,
                             ..Default::default()
                         };
-                        self.select(refreshed_target(&self.config.characters, &target));
+                        self.open_public(ctx, refreshed_target(&self.config.characters, &target));
                     }
                 }
                 Err(error) => self.status = error.to_string(),
@@ -1980,6 +2249,9 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             let previous = self.config.active.clone();
             let mut selected = previous.clone();
+            if !self.client.token.is_empty() {
+                ui.small(format!("{} · {}", self.config.community, self.client.url));
+            }
             theme::caption(ui, "JE JOUE");
             egui::ComboBox::from_id_salt("active")
                 .width(if self.compact { 150. } else { 210. })
@@ -2713,6 +2985,7 @@ impl eframe::App for App {
                             .config
                             .characters
                             .iter()
+                            .chain(&self.directory)
                             .find(|c| key(&c.name) == key(&name) && key(&c.server) == key(&server))
                             .cloned()
                             .unwrap_or(Character {
@@ -2720,7 +2993,7 @@ impl eframe::App for App {
                                 server,
                                 ..Default::default()
                             });
-                        self.select(c);
+                        self.open_public(ctx, c);
                         self.tab = 0;
                     }
                 } else {
@@ -2782,3 +3055,7 @@ mod tests {
         assert!(error.to_string().contains("Soon"));
     }
 }
+
+#[cfg(all(test, not(windows)))]
+#[path = "community_desktop_tests.rs"]
+mod community_desktop_tests;

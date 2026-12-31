@@ -121,7 +121,7 @@ Dans un autre terminal, lancer le service :
 cargo run --locked --no-default-features --features server --bin nexus-server
 ```
 
-Par défaut : `127.0.0.1:8765`. Les données partagées sont dans `data/community.sqlite`. Une démo API locale est disponible avec `--demo` ; cette option ne peut pas écouter sur une adresse non locale.
+Par défaut : `127.0.0.1:8765`. Chaque guilde a son propre fichier SQLite. Voir [Nexus partagé, serveur autonome et migration](docs/HEBERGEMENT.md) avant le démarrage. Une démo API locale est disponible avec `--demo` ; cette option ne peut pas écouter sur une adresse non locale.
 
 Configurer une application Discord, un serveur de test et une URL HTTPS pour les interactions : [guide Discord](docs/DISCORD.md). Le bot n’a pas besoin de lire les messages. Les fiches existantes dans les salons sont à reprendre manuellement dans ce prototype.
 
@@ -135,14 +135,14 @@ Les membres sans overlay peuvent créer/modifier/consulter leurs fiches, créer/
 | Fiches personnelles et notes | `private.sqlite` sur le PC |
 | Notes d’événement | `private.sqlite` sur le PC, dans l’onglet **Notes d’événement** |
 | Identité active, zones OCR, apparence et positions de fenêtre | `settings.json` dans le profil local |
-| Cache des fiches publiques et session du mode communautaire | `settings.json` dans le profil `community` |
+| Fiches publiques et session communautaire | En mémoire uniquement |
 | Export du carnet actif | Fichier JSON choisi par l’utilisateur |
 
 Sous Windows, la racine habituelle est `%LOCALAPPDATA%\NexusRP\NexusRP\data`, avec les sous-dossiers `local` (alpha), `demo` et `community`. **Options → Paramètres… → Données locales** indique le chemin effectivement utilisé. Une ancienne démo passée en profil sans exemples peut être reprise par l’alpha si aucun profil `local` n’existe encore.
 
 L’export JSON contient seulement les fiches du carnet du personnage actif : il n’inclut ni les notes d’événement ni les réglages. Pour une sauvegarde complète, quitter Nexus puis copier le dossier du profil, notamment `private.sqlite` et `settings.json`. Voir les étapes de restauration dans le [guide alpha](docs/ALPHA.md).
 
-Les données privées ne sont ni chiffrées ni synchronisées. Le jeton communautaire est stocké localement en clair pour ce prototype. Ne pas partager le dossier de données ni les exports.
+Les données privées ne sont ni chiffrées ni synchronisées. Les sauvegardes des anciens réglages peuvent contenir un ancien jeton en clair. Ne pas partager le dossier de données ni les exports.
 
 L’identité en jeu est fixe après création : serveur + nom exact. Les renommages, transferts, arbitrages de propriété et migrations de carnets restent à concevoir. Le serveur ne vérifie pas encore la possession réelle d’un personnage SWTOR ; la modération gère les contestations.
 

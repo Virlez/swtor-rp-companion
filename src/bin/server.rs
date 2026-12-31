@@ -1,49 +1,82 @@
 use anyhow::{ensure, Result};
 use nexus_rp::{
-    api::{router, AppState},
+    api::router,
+    community::{config, AppState, Community, Guild},
     store::Store,
 };
-use std::{env, sync::Arc};
+use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
 
+fn address(bind: Option<String>, port: Option<String>) -> Result<SocketAddr> {
+    if let Some(bind) = bind {
+        return Ok(bind.parse()?);
+    }
+    if let Some(port) = port {
+        let port = port.parse::<u16>()?;
+        ensure!(port > 0, "PORT invalide");
+        return Ok(([0, 0, 0, 0], port).into());
+    }
+    Ok(([127, 0, 0, 1], 8765).into())
+}
 #[tokio::main]
 async fn main() -> Result<()> {
+    let var = |name| env::var(name).ok();
     let demo = env::args().any(|a| a == "--demo");
-    let bind = env::var("NEXUS_BIND").unwrap_or("127.0.0.1:8765".into());
-    let addr: std::net::SocketAddr = bind.parse()?;
-    ensure!(
-        !demo || addr.ip().is_loopback(),
-        "Le mode démo doit rester sur localhost"
-    );
-    let store = Store::new(
-        env::var("NEXUS_DB").unwrap_or(
-            if demo {
-                "data/demo.sqlite"
-            } else {
-                "data/community.sqlite"
-            }
-            .into(),
-        ),
-    )?;
-    if demo {
+    let addr = address(var("NEXUS_BIND"), var("PORT"))?;
+    let dir = PathBuf::from(var("NEXUS_DATA").unwrap_or("data".into()));
+    let state = if demo {
+        ensure!(
+            addr.ip().is_loopback() && var("PORT").is_none(),
+            "Démo locale uniquement"
+        );
+        let store = Store::community(&dir.join("demo-server.sqlite"), "demo", false)?;
         store.demo()?;
-    }
-    let state = Arc::new(AppState {
-        store,
-        demo,
-        discord_key: env::var("DISCORD_PUBLIC_KEY").ok(),
-        guild_id: env::var("DISCORD_GUILD_ID").unwrap_or_default(),
-        mod_roles: env::var("DISCORD_MOD_ROLE_IDS")
-            .unwrap_or_default()
-            .split(',')
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .collect(),
-    });
+        let guild = Guild {
+            id: "demo".into(),
+            name: "Démo".into(),
+            roles: vec![],
+        };
+        AppState {
+            communities: [("demo".into(), Community::new(guild, store))].into(),
+            demo: true,
+            discord_key: None,
+        }
+    } else {
+        let guilds = config(
+            var("NEXUS_GUILDS"),
+            var("DISCORD_GUILD_ID"),
+            var("DISCORD_MOD_ROLE_IDS"),
+        )?;
+        let legacy = var("NEXUS_DB")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dir.join("community.sqlite"));
+        ensure!(
+            var("NEXUS_DB").is_none() || legacy.try_exists()?,
+            "NEXUS_DB introuvable, vérifier le chemin et le volume de reprise"
+        );
+        AppState::open(
+            &dir,
+            guilds,
+            env::var("DISCORD_PUBLIC_KEY")?,
+            &legacy,
+            var("NEXUS_LEGACY_GUILD_ID"),
+        )?
+    };
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    println!(
-        "Nexus RP : http://{addr}{}",
-        if demo { " · DÉMO LOCALE" } else { "" }
-    );
-    axum::serve(listener, router(state)).await?;
+    println!("Nexus RP : http://{addr}");
+    axum::serve(listener, router(Arc::new(state))).await?;
     Ok(())
+}
+#[test]
+fn railway_port() {
+    assert!(address(None, None).unwrap().ip().is_loopback());
+    assert_eq!(
+        address(None, Some("4321".into())).unwrap().to_string(),
+        "0.0.0.0:4321"
+    );
+    assert_eq!(
+        address(Some("127.0.0.1:42".into()), Some("4321".into()))
+            .unwrap()
+            .port(),
+        42
+    );
 }

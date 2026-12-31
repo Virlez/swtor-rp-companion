@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 pub fn verify(public_key: &str, signature: &str, timestamp: &str, body: &[u8]) -> Result<()> {
     let t: i64 = timestamp.parse()?;
-    ensure!((now() - t).abs() <= 300, "Interaction expirée");
+    ensure!(now().abs_diff(t) <= 300, "Interaction expirée");
     let bytes = hex::decode(public_key)?;
     let key = VerifyingKey::from_bytes(bytes.as_slice().try_into()?)?;
     let sig = Signature::from_slice(&hex::decode(signature)?)?;
@@ -87,24 +87,13 @@ fn field(v: &Value, id: &str) -> String {
         .unwrap_or_default()
         .into()
 }
-fn char_find(s: &AppState, uid: &str, input: &str, server: &str) -> Result<Character> {
-    let matches: Vec<_> = s
-        .store
-        .characters(uid)?
-        .into_iter()
-        .filter(|c| {
-            c.id == input
-                || (key(&c.name) == key(input)
-                    && (server.is_empty() || key(&c.server) == key(server)))
-        })
-        .collect();
-    ensure!(
-        matches.len() == 1,
-        "Personnage introuvable ou ambigu ; indique le serveur ou l’identifiant de fiche"
-    );
-    Ok(matches[0].clone())
+struct Interaction {
+    store: crate::store::Store,
 }
-fn place_find(s: &AppState, uid: &str, input: &str) -> Result<Place> {
+fn char_find(s: &Interaction, uid: &str, input: &str, server: &str) -> Result<Character> {
+    s.store.character(uid, Some(input), input, server)
+}
+fn place_find(s: &Interaction, uid: &str, input: &str) -> Result<Place> {
     s.store
         .places(uid)?
         .into_iter()
@@ -113,9 +102,11 @@ fn place_find(s: &AppState, uid: &str, input: &str) -> Result<Place> {
 }
 
 pub fn handle(s: &AppState, v: &Value) -> Result<Value> {
+    let guild_id = v["guild_id"].as_str().context("Serveur requis")?;
+    let community = s.communities.get(guild_id).context("Serveur non inscrit")?;
     ensure!(
-        !s.guild_id.is_empty() && v["guild_id"].as_str() == Some(&s.guild_id),
-        "Commande réservée au serveur communautaire"
+        !s.demo && (v["type"] == 2 || v["type"] == 5),
+        "Interaction invalide"
     );
     let member = &v["member"];
     let user = &member["user"];
@@ -131,9 +122,13 @@ pub fn handle(s: &AppState, v: &Value) -> Result<Value> {
         || roles.is_some_and(|a| {
             a.iter().any(|r| {
                 r.as_str()
-                    .is_some_and(|r| s.mod_roles.iter().any(|m| m == r))
+                    .is_some_and(|r| community.guild.roles.iter().any(|m| m == r))
             })
         });
+    community.limit(format!("discord:{uid}"), 60)?;
+    let s = &Interaction {
+        store: community.store.for_interaction(moderator),
+    };
     s.store.identity(&Identity {
         id: uid.into(),
         name: member["nick"]
@@ -142,10 +137,14 @@ pub fn handle(s: &AppState, v: &Value) -> Result<Value> {
             .or(user["username"].as_str())
             .unwrap_or("Membre")
             .into(),
-        moderator,
+        moderator: false,
     })?;
     if v["type"] == 5 {
-        let custom = v["data"]["custom_id"].as_str().unwrap_or_default();
+        let custom = v["data"]["custom_id"]
+            .as_str()
+            .unwrap_or_default()
+            .strip_prefix(&format!("{guild_id}:"))
+            .context("Formulaire hors communauté")?;
         if custom.starts_with("character:") {
             let cid = custom.trim_start_matches("character:");
             let c = Character {
@@ -177,12 +176,12 @@ pub fn handle(s: &AppState, v: &Value) -> Result<Value> {
     }
     match v["data"]["name"].as_str().unwrap_or_default(){
         "lier"=>Ok(reply(&format!("Code privé à coller dans Paramètres → Lier Discord :\n`{}`\nUsage unique, valable 5 minutes. Session de 24 h. Ne le partage pas.",s.store.code(uid)?))),
-        "fiche_creer"=>Ok(modal("Créer ma fiche","character:",&[("name","Nom exact en jeu","",false),("server","Serveur","The Leviathan",false),("rp","RP : informations observables","",true),("hrp","Hors RP : contexte et limites","",true)])),
+        "fiche_creer"=>Ok(modal("Créer ma fiche",&format!("{guild_id}:character:"),&[("name","Nom exact en jeu","",false),("server","Serveur","The Leviathan",false),("rp","RP : informations observables","",true),("hrp","Hors RP : contexte et limites","",true)])),
         "fiche_modifier"=>{
             let c=char_find(s,uid,&text(v,"personnage"),&text(v,"serveur"))?;
             ensure!(c.owner==uid,"Tu peux modifier uniquement tes propres fiches");
             ensure!(c.rp.chars().count()<=3500&&c.hrp.chars().count()<=3500,"Fiche longue : utilise l’application pour conserver son contenu");
-            Ok(modal("Modifier ma fiche",&format!("character:{}",c.id),&[("name","Nom exact en jeu",&c.name,false),("server","Serveur",&c.server,false),("rp","RP : informations observables",&c.rp,true),("hrp","Hors RP : contexte et limites",&c.hrp,true)]))
+            Ok(modal("Modifier ma fiche",&format!("{guild_id}:character:{}",c.id),&[("name","Nom exact en jeu",&c.name,false),("server","Serveur",&c.server,false),("rp","RP : informations observables",&c.rp,true),("hrp","Hors RP : contexte et limites",&c.hrp,true)]))
         },
         "fiche"=>{
             let c=char_find(s,uid,&text(v,"personnage"),&text(v,"serveur"))?;
@@ -214,13 +213,14 @@ pub fn handle(s: &AppState, v: &Value) -> Result<Value> {
             let p=place_find(s,uid,&text(v,"lieu"))?;
             Ok(json!({"type":4,"data":{"flags":64,"allowed_mentions":{"parse":[]},"embeds":[{"title":p.name,"description":trim(&p.description,1800),"fields":[{"name":"Menu / informations","value":trim(if p.menu.is_empty(){"Non renseigné"}else{&p.menu},950)}]}]}}))
         },
-        "lieu_creer"=>{ensure!(moderator,"Réservé à la modération");Ok(modal("Créer un lieu","place:",&[("name","Nom du lieu","",false),("description","Description RP","",true),("menu","Menu et informations","",true)]))},
+        "lieu_creer"=>{ensure!(moderator,"Réservé à la modération");Ok(modal("Créer un lieu",&format!("{guild_id}:place:"),&[("name","Nom du lieu","",false),("description","Description RP","",true),("menu","Menu et informations","",true)]))},
         "lieu_modifier"=>{
             let p=place_find(s,uid,&text(v,"lieu"))?;ensure!(p.can_edit,"Réservé au responsable du lieu");
             ensure!(p.description.chars().count()<=3500&&p.menu.chars().count()<=3500,"Fiche longue : utilise l’application");
-            Ok(modal("Modifier un lieu",&format!("place:{}",p.id),&[("name","Nom du lieu",&p.name,false),("description","Description RP",&p.description,true),("menu","Menu et informations",&p.menu,true)]))
+            Ok(modal("Modifier un lieu",&format!("{guild_id}:place:{}",p.id),&[("name","Nom du lieu",&p.name,false),("description","Description RP",&p.description,true),("menu","Menu et informations",&p.menu,true)]))
         },
         "lieu_responsable"=>{let p=place_find(s,uid,&text(v,"lieu"))?;s.store.manager(uid,&p.id,&text(v,"membre"))?;Ok(reply("Responsable ajouté."))},
+        "revoquer"=>{ensure!(moderator,"Réservé à la modération");s.store.revoke_user(&text(v,"membre"))?;Ok(reply("Codes et sessions révoqués ici."))},
         "moderer"=>{s.store.moderate(uid,&text(v,"personnage"),opt(v,"masquer").as_bool().unwrap_or(true),&text(v,"motif"))?;Ok(reply("Modération enregistrée. Utilise l’identifiant pour rétablir une fiche masquée."))},
         _=>bail!("Commande inconnue")
     }
@@ -241,6 +241,11 @@ pub fn commands() -> Value {
     };
     let c = |name, description, options: Vec<Value>| json!({"name":name,"description":description,"type":1,"options":options});
     json!([
+        c(
+            "revoquer",
+            "Révoquer les sessions et codes dans ce Discord",
+            vec![option("membre", "Membre concerné", 6, true)]
+        ),
         c("lier", "Lier ton application Nexus à Discord", vec![]),
         c("fiche_creer", "Créer ta fiche de personnage", vec![]),
         c(

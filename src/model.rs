@@ -13,6 +13,7 @@ pub struct Identity {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Character {
     #[serde(default)]
     pub id: String,
@@ -21,8 +22,10 @@ pub struct Character {
     pub name: String,
     pub server: String,
     #[serde(default)]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub rp: String,
     #[serde(default)]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub hrp: String,
     #[serde(default)]
     pub hidden: bool,
@@ -42,6 +45,7 @@ pub fn refreshed_target(characters: &[Character], target: &Character) -> Charact
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Place {
     #[serde(default)]
     pub id: String,
@@ -55,6 +59,7 @@ pub struct Place {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Scene {
     #[serde(default)]
     pub id: String,

@@ -31,6 +31,8 @@ fn id() -> String {
 #[derive(Clone)]
 pub struct Store {
     path: PathBuf,
+    guild: String,
+    permission: Option<bool>,
 }
 
 impl Store {
@@ -40,6 +42,8 @@ impl Store {
         }
         let this = Self {
             path: path.as_ref().into(),
+            guild: String::new(),
+            permission: None,
         };
         this.db()?.execute_batch("
           PRAGMA journal_mode=WAL;
@@ -57,6 +61,82 @@ impl Store {
         Ok(this)
     }
 
+    #[cfg(feature = "server")]
+    pub fn community(path: &Path, guild: &str, legacy: bool) -> Result<Self> {
+        if path.try_exists()? {
+            let db =
+                Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            let bound: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='community')",
+                [],
+                |r| r.get(0),
+            )?;
+            if bound {
+                let current: String =
+                    db.query_row("SELECT guild FROM community", [], |r| r.get(0))?;
+                ensure!(current == guild, "Base déjà affectée à une autre guilde");
+            } else {
+                ensure!(
+                    legacy,
+                    "Base sans affectation, reprise explicite nécessaire"
+                );
+                let demo: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM users WHERE id='demo')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                ensure!(!demo, "Migration d'une démo interdite");
+                let backup = path.with_extension("sqlite.before-nexus");
+                ensure!(
+                    !backup.try_exists()?,
+                    "Vérifier la sauvegarde existante avant reprise"
+                );
+                db.execute(
+                    "VACUUM INTO ?1",
+                    [backup.to_str().context("Chemin invalide")?],
+                )?;
+            }
+        }
+        let mut store = Self::new(path)?;
+        store.guild = guild.into();
+        // Seule la démo locale utilise le rôle des données d'exemple.
+        store.permission = (guild != "demo").then_some(false);
+        let mut db = store.db()?;
+        let tx = db.transaction()?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS community(guild TEXT PRIMARY KEY)")?;
+        if tx.query_row("SELECT count(*) FROM community", [], |r| {
+            r.get::<_, usize>(0)
+        })? == 0
+        {
+            tx.execute("INSERT INTO community VALUES(?)", [guild])?;
+            tx.execute_batch(
+                "DELETE FROM codes; DELETE FROM tokens; UPDATE users SET moderator=0;",
+            )?;
+        }
+        tx.commit()?;
+        store.purge()?;
+        Ok(store)
+    }
+    #[cfg(feature = "server")]
+    pub(crate) fn for_interaction(&self, moderator: bool) -> Self {
+        Self {
+            permission: Some(moderator),
+            ..self.clone()
+        }
+    }
+    fn issue(&self) -> String {
+        if self.guild.is_empty() {
+            secret()
+        } else {
+            format!("{}.{}", self.guild, secret())
+        }
+    }
+    pub fn purge(&self) -> Result<()> {
+        let db = self.db()?;
+        db.execute("DELETE FROM codes WHERE expires<=?", [now()])?;
+        db.execute("DELETE FROM tokens WHERE expires<=?", [now()])?;
+        Ok(())
+    }
     fn db(&self) -> Result<Connection> {
         let db = Connection::open(&self.path)?;
         db.busy_timeout(std::time::Duration::from_secs(10))?;
@@ -75,7 +155,7 @@ impl Store {
                     Ok(Identity {
                         id: r.get(0)?,
                         name: r.get(1)?,
-                        moderator: r.get(2)?,
+                        moderator: self.permission.unwrap_or(r.get(2)?),
                     })
                 },
             )
@@ -84,8 +164,10 @@ impl Store {
     }
     pub fn code(&self, uid: &str) -> Result<String> {
         self.user(uid)?;
-        let code = secret();
-        let db = self.db()?;
+        let code = self.issue();
+        self.purge()?;
+        let mut connection = self.db()?;
+        let db = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         db.execute(
             "DELETE FROM codes WHERE uid=?1 OR expires<?2",
             params![uid, now()],
@@ -94,6 +176,7 @@ impl Store {
             "INSERT INTO codes VALUES(?1,?2,?3)",
             params![hash(&code), uid, now() + 300],
         )?;
+        db.commit()?;
         Ok(code)
     }
     pub fn redeem(&self, code: &str) -> Result<String> {
@@ -108,7 +191,7 @@ impl Store {
             .optional()?
             .context("Code invalide ou expiré ; relance /lier")?;
         tx.execute("DELETE FROM codes WHERE hash=?1", [hash(code)])?;
-        let token = secret();
+        let token = self.issue();
         tx.execute(
             "INSERT INTO tokens VALUES(?1,?2,?3)",
             params![hash(&token), uid, now() + 86400],
@@ -150,6 +233,55 @@ impl Store {
             .query_map([uid], Self::character_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+    pub fn directory(
+        &self,
+        uid: &str,
+        query: &str,
+        page: u32,
+        mine: bool,
+    ) -> Result<Vec<Character>> {
+        ensure!(
+            query.len() <= 320 && page <= 100000,
+            "Recherche trop longue"
+        );
+        self.user(uid)?;
+        let db = self.db()?;
+        let mut q = db.prepare(
+            "SELECT id,owner,name,server,'','',hidden FROM characters
+            WHERE (hidden=0 OR owner=?1) AND (NOT ?2 OR owner=?1) AND instr(name_key,?3)>0
+            ORDER BY name_key,server_key LIMIT ?4 OFFSET ?5",
+        )?;
+        let rows = q
+            .query_map(
+                params![uid, mine, key(query), if mine { -1 } else { 25 }, page * 25],
+                Self::character_row,
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+    pub fn character(
+        &self,
+        uid: &str,
+        cid: Option<&str>,
+        name: &str,
+        server: &str,
+    ) -> Result<Character> {
+        self.user(uid)?;
+        ensure!(
+            name.len() <= 320 && server.len() <= 320,
+            "Recherche trop longue"
+        );
+        let db = self.db()?;
+        let mut q=db.prepare("SELECT id,owner,name,server,rp,hrp,hidden FROM characters WHERE
+            (hidden=0 OR owner=?1) AND (id=?2 OR (name_key=?3 AND (?4='' OR server_key=?4))) LIMIT 2")?;
+        let mut rows = q.query_map(
+            params![uid, cid, key(name), key(server)],
+            Self::character_row,
+        )?;
+        let c = rows.next().context("Fiche introuvable")??;
+        ensure!(rows.next().is_none(), "Nom ambigu, indique le serveur");
+        Ok(c)
     }
     pub fn save_character(&self, uid: &str, c: &Character, cid: Option<&str>) -> Result<String> {
         self.user(uid)?;
@@ -379,9 +511,10 @@ impl Store {
     pub fn join(&self, uid: &str, sid: &str, cid: &str) -> Result<()> {
         self.scene(uid, sid)?;
         ensure!(
-            self.characters(uid)?
-                .iter()
-                .any(|c| c.id == cid && c.owner == uid && !c.hidden),
+            {
+                let c = self.character(uid, Some(cid), "", "")?;
+                c.owner == uid && !c.hidden
+            },
             "Choisis un de tes personnages publiés"
         );
         self.db()?.execute("INSERT INTO presence VALUES(?1,?2,?3) ON CONFLICT(cid) DO UPDATE SET sid=excluded.sid,expires=excluded.expires",params![cid,sid,now()+4*3600])?;
@@ -468,8 +601,11 @@ impl Store {
         Ok(())
     }
     pub fn revoke_user(&self, uid: &str) -> Result<()> {
-        self.db()?
-            .execute("DELETE FROM tokens WHERE uid=?1", [uid])?;
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM tokens WHERE uid=?1", [uid])?;
+        tx.execute("DELETE FROM codes WHERE uid=?1", [uid])?;
+        tx.commit()?;
         Ok(())
     }
 }

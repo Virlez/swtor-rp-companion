@@ -33,9 +33,9 @@ Les règles communautaires sont partagées entre le service et le Store utilisé
 
 Les profils sont stockés sous la racine renvoyée par `directories::ProjectDirs` : `local` pour l’alpha, `demo` pour la démo et `community` pour le client communautaire. Sous Windows, cette racine est habituellement `%LOCALAPPDATA%\NexusRP\NexusRP\data`. Le chemin réel du profil est affiché dans les paramètres. Si `local` n’existe pas et qu’un ancien profil `demo` est marqué sans exemples, l’alpha reprend ce profil pour conserver ses carnets.
 
-Chaque profil contient `private.sqlite` et `settings.json`. Le profil de démo possède aussi `demo.sqlite`. La base du service est indépendante : `data/community.sqlite` par défaut, ou `data/demo.sqlite` pour le serveur `--demo`, avec remplacement possible par `NEXUS_DB`.
+Chaque profil contient `private.sqlite` et `settings.json`. Le profil de démo possède aussi `demo.sqlite`. Le service ouvre une base indépendante par guilde configurée. Voir [le guide de reprise](HEBERGEMENT.md) pour les anciennes bases.
 
-Pour un personnage local, l’observateur du carnet est son identifiant local. Pour un personnage communautaire, il est identifié par service + compte Discord + identifiant de personnage actif ; en démo, le service est remplacé par le préfixe `demo`. La cible est identifiée par serveur + nom normalisés. Cela permet une fiche privée sans inscription de la cible et sa coexistence avec une fiche publique créée ultérieurement.
+Pour un personnage local, l’observateur du carnet est son identifiant local. Pour un personnage communautaire, il est identifié par origine + guilde + compte Discord + identifiant de personnage actif ; en démo, le service est remplacé par le préfixe `demo`. La cible est identifiée par serveur + nom normalisés. Cela permet une fiche privée sans inscription de la cible et sa coexistence avec une fiche publique créée ultérieurement.
 
 Les notes d’événement sont stockées dans une table distincte de `private.sqlite`. Elles sont communes au profil et ne sont pas filtrées par personnage. L’export JSON ne contient que les fiches du carnet actif ; il exclut les notes d’événement et les réglages. Une sauvegarde complète se fait application fermée en copiant le dossier du profil.
 
@@ -55,7 +55,13 @@ Le service utilise des opérations SQLite courtes directement dans les handlers 
 
 - Vérifier les OCR, DPI, multi-écrans, raccourcis et modes d’affichage sur Windows/SWTOR.
 - Mesurer les FPS, RSS, CPU au repos et latence de lecture ; comparer à SWTOR seul.
-- Signer l’application et l’installateur, compléter l’installation manuelle des mises à jour, stocker le jeton dans le coffre Windows et définir une stratégie de récupération des données.
-- Ajouter révocation des sessions/invitations, rafraîchissement d’appartenance Discord, limitation de débit et audit accessible à la modération.
+- Signer l’application et l’installateur, compléter l’installation manuelle des mises à jour, définir une stratégie de récupération des données.
+- Ajouter révocation des invitations, rafraîchissement d’appartenance Discord et audit accessible à la modération.
 - Prévoir fermeture/archivage des scènes, retrait de responsables, pagination Discord et traitement des changements d’identité en jeu.
 - Sauvegarder les bases et tester leur restauration. Les exports JSON ne remplacent pas la sauvegarde des données communautaires.
+
+## Frontières communautaires
+
+Le registre chargé au démarrage associe chaque identifiant autorisé à un Store. Le préfixe du code ou du Bearer sélectionne une entrée en temps constant. Le hachage du secret complet doit ensuite correspondre dans cette base. Les rôles proviennent uniquement de l’interaction signée en cours. Les routes HTTP de modération, création de lieu et nomination de responsable sont désactivées.
+
+Le rafraîchissement lit /me, /characters/mine, /scenes et /places. GET /characters?q=…&page=0 retourne au plus 25 résumés. GET /characters/{id} et /characters/exact?server=…&name=… vérifient la visibilité à chaque consultation. Les résultats restent en mémoire. Changer de session remplace le canal de réponses, invalide le contexte partagé et sauvegarde le carnet. L’OCR confirmé effectue un rapprochement local. Une recherche distante exige une action explicite.

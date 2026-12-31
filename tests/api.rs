@@ -5,6 +5,7 @@ use axum::{
 };
 use nexus_rp::{
     api::{router, AppState},
+    community::{Community, Guild},
     model::*,
     store::Store,
 };
@@ -12,10 +13,23 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tower::ServiceExt;
 
+fn state(s: Store) -> AppState {
+    let guild = Guild {
+        id: "guild".into(),
+        name: "Test".into(),
+        roles: vec!["mod".into()],
+    };
+    AppState {
+        communities: [("guild".into(), Community::new(guild, s))].into(),
+        demo: false,
+        discord_key: None,
+    }
+}
+
 #[tokio::test]
 async fn api_enforces_private_scene_access_and_does_not_expose_demo_login() {
     let d = tempfile::tempdir().unwrap();
-    let s = Store::new(d.path().join("db.sqlite")).unwrap();
+    let s = Store::community(&d.path().join("db.sqlite"), "guild", false).unwrap();
     for id in ["a", "b"] {
         s.identity(&Identity {
             id: id.into(),
@@ -36,13 +50,7 @@ async fn api_enforces_private_scene_access_and_does_not_expose_demo_login() {
         )
         .unwrap();
     let token = s.redeem(&s.code("b").unwrap()).unwrap();
-    let app = router(Arc::new(AppState {
-        store: s,
-        demo: false,
-        discord_key: None,
-        guild_id: String::new(),
-        mod_roles: vec![],
-    }));
+    let app = router(Arc::new(state(s)));
     let response = app
         .clone()
         .oneshot(
@@ -67,7 +75,7 @@ async fn api_enforces_private_scene_access_and_does_not_expose_demo_login() {
             .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
     let response = app
         .clone()
@@ -130,16 +138,12 @@ fn discord_rejects_other_guilds_and_modal_cannot_edit_someone_elses_profile() {
             None,
         )
         .unwrap();
-    let state = AppState {
-        store: s,
-        demo: false,
-        discord_key: None,
-        guild_id: "guild".into(),
-        mod_roles: vec!["mod".into()],
-    };
-    let mut v = json!({"type":5,"guild_id":"other","member":{"user":{"id":"b","username":"b"},"roles":[]},"data":{"custom_id":format!("character:{cid}"),"components":[{"components":[{"custom_id":"name","value":"A"},{"custom_id":"server","value":"S"},{"custom_id":"rp","value":"HACKED"}]}]}});
+    let state = state(s);
+    let mut v = json!({"type":5,"guild_id":"other","member":{"user":{"id":"b","username":"b"},"roles":[]},"data":{"custom_id":format!("guild:character:{cid}"),"components":[{"components":[{"custom_id":"name","value":"A"},{"custom_id":"server","value":"S"},{"custom_id":"rp","value":"HACKED"}]}]}});
     assert!(nexus_rp::discord::handle(&state, &v).is_err());
     v["guild_id"] = json!("guild");
     assert!(nexus_rp::discord::handle(&state, &v).is_err());
-    assert!(state.store.characters("a").unwrap()[0].rp.is_empty());
+    assert!(state.communities["guild"].store.characters("a").unwrap()[0]
+        .rp
+        .is_empty());
 }
