@@ -174,3 +174,27 @@ Copyright (c) 2026 Andrea Ivaldi (Virlez) et les contributeurs de Nexus RP.
 Le code et la documentation propres à Nexus RP sont sous **GNU GPL version 3 uniquement** (`GPL-3.0-only`) ; le texte complet est dans [LICENSE](LICENSE). La redistribution d’une version modifiée doit conserver la GPLv3 et fournir le code source correspondant selon ses conditions. L’usage commercial reste autorisé.
 
 Les dépendances conservent leurs licences respectives. Cette licence ne couvre pas les marques ni les contenus de SWTOR ou Star Wars appartenant à des tiers. Nexus RP est un projet communautaire indépendant.
+
+### Dés personnels Rollz
+
+L’onglet **Dés · Rollz**, également accessible depuis **Dés** dans la mini-barre,
+réutilise [Rollz Core v0.1.0](https://github.com/Virlez/rollz-core/releases/tag/v0.1.0) en Rust natif.
+Les formules, favoris et les 30 derniers jets sont propres au personnage actif,
+enregistrés dans `private.sqlite` sans envoi communautaire. La mini-barre affiche
+le total pendant huit secondes sans restaurer la fenêtre ni prendre le focus.
+
+Par défaut, le jet utilise le générateur cryptographique local (fonctionne sans Internet).
+Un opérateur peut définir `NEXUS_ROLLZ_CONTACT` à un contact public approprié pour
+permettre les modes RANDOM.ORG strict ou avec secours crypto, signalé par résultat.
+Aucune adresse personnelle n’est intégrée. Les sauvegardes complètes du profil
+incluent les dés ; l’export JSON du carnet privé ne les inclut pas.
+
+### Rooms de dés indépendantes de Discord
+
+Dans l'onglet **Dés · Rollz → Room**, crée une room ou rejoins-la avec un code
+de dix caractères et un pseudo RP, sans compte Discord. **Copier l'invitation**
+inclut l'origine du service pour les joueurs qui n'ont pas la même configuration.
+Choisis **Lancer dans la room** pour un jet calculé côté serveur et visible par
+ses participants ; **Lancer en privé** reste local. La mini-barre affiche aussi
+les jets reçus des autres joueurs sans ouvrir la fenêtre principale.
+Voir [Rooms : usage, confidentialité et recette](docs/ROLLZ_ROOMS.md).

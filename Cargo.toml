@@ -11,11 +11,13 @@ default-run = "nexus-desktop"
 
 [features]
 default = ["desktop", "server"]
-desktop = ["dep:eframe", "dep:rfd", "dep:directories", "dep:raw-window-handle", "dep:semver"]
-server = ["dep:axum", "dep:tokio", "dep:ed25519-dalek", "dep:hex"]
+desktop = ["dice", "dep:eframe", "dep:rfd", "dep:directories", "dep:raw-window-handle", "dep:semver"]
+dice = ["dep:rollz-core", "dep:tokio"]
+server = ["dice", "dep:axum", "dep:tokio", "dep:ed25519-dalek", "dep:hex"]
 
 [dependencies]
 anyhow = "1"
+rollz-core = { git = "https://github.com/Virlez/rollz-core.git", tag = "v0.1.0", features = ["random-org"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
