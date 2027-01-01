@@ -11,8 +11,9 @@ use std::{
 
 const OVERLAY_RADIUS: u8 = 16;
 const MIN_WINDOW_SIZE: egui::Vec2 = egui::vec2(650., 520.);
-const MINI_BAR_SIZE: egui::Vec2 = egui::vec2(510., 54.);
+const MINI_BAR_SIZE: egui::Vec2 = egui::vec2(600., 54.);
 const EVENT_NOTES_TAB: u8 = 3;
+const DICE_TAB: u8 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LaunchMode {
@@ -485,6 +486,7 @@ pub struct App {
     client: Client,
     book: Notebook,
     event_notes: EventNotes,
+    dice: crate::dice_ui::DicePanel,
     scenes: Vec<Scene>,
     places: Vec<Place>,
     scene: Option<Scene>,
@@ -580,6 +582,7 @@ impl App {
         };
         let book = Notebook::new(dir.join("private.sqlite"))?;
         let event_notes = EventNotes::load(&book)?;
+        let dice = crate::dice_ui::DicePanel::new(&dir.join("private.sqlite"))?;
         let (tx, rx) = mpsc::channel();
         config.appearance.normalize();
         theme::apply(&cc.egui_ctx, config.appearance);
@@ -624,6 +627,7 @@ impl App {
             client,
             book,
             event_notes,
+            dice,
             scenes: vec![],
             places: vec![],
             scene: None,
@@ -2144,6 +2148,14 @@ impl App {
                             self.expand_window(ctx);
                         }
                         if ui
+                            .button("Dés")
+                            .on_hover_text("Ouvrir le lanceur Rollz")
+                            .clicked()
+                        {
+                            self.expand_window(ctx);
+                            self.tab = DICE_TAB;
+                        }
+                        if ui
                             .button("Carnet")
                             .on_hover_text("Ouvrir le carnet privé")
                             .clicked()
@@ -2163,7 +2175,16 @@ impl App {
                             self.scan(ctx, OcrSubject::Target);
                         }
                         let drag_right = ui.available_rect_before_wrap().right();
-                        if self.busy {
+                        if let Some(notice) = self.dice.mini_notice(ctx) {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(notice).small().strong().color(theme::GOLD),
+                                )
+                                .selectable(false)
+                                .truncate(),
+                            )
+                            .on_hover_text(notice);
+                        } else if self.busy {
                             ui.spinner();
                         } else {
                             ui.add(
@@ -2357,6 +2378,7 @@ impl App {
                 (1, "Scènes RP"),
                 (2, "Lieux & menus"),
                 (EVENT_NOTES_TAB, "Notes d’événement"),
+                (DICE_TAB, "Dés · Rollz"),
             ] {
                 let active = self.tab == tab;
                 let available = !self.alpha || !matches!(tab, 1 | 2);
@@ -2431,6 +2453,12 @@ impl App {
                         egui::ScrollArea::vertical().show(&mut pane, |ui| self.scenes_ui(ui, ctx));
                     }
                     EVENT_NOTES_TAB => self.event_notes.show(&mut pane, &self.book),
+                    DICE_TAB => {
+                        let active = self.active_character();
+                        let name = active.map(|c| c.name.clone()).unwrap_or_default();
+                        let observer = active.map(|_| self.observer());
+                        self.dice.show(&mut pane, observer, &name);
+                    }
                     _ => {
                         egui::ScrollArea::vertical().show(&mut pane, |ui| self.places_ui(ui));
                     }
@@ -2907,6 +2935,9 @@ impl eframe::App for App {
             self.initialize_window = false;
         }
         self.poll(ctx);
+        let observer = self.active_character().map(|_| self.observer());
+        self.dice.synchronize(observer);
+        self.dice.poll();
         for event in self.hotkeys.poll() {
             match event.action {
                 1 if self.calibration.is_none()

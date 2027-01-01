@@ -6,6 +6,10 @@ pub mod calibration;
 pub mod community;
 #[cfg(feature = "desktop")]
 pub mod desktop;
+#[cfg(feature = "dice")]
+pub mod dice;
+#[cfg(feature = "desktop")]
+mod dice_ui;
 #[cfg(feature = "server")]
 pub mod discord;
 #[cfg(feature = "desktop")]
