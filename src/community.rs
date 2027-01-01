@@ -102,6 +102,7 @@ pub struct AppState {
     pub communities: HashMap<String, Community>,
     pub discord_key: Option<String>,
     pub demo: bool,
+    pub rooms: Option<crate::rooms::RoomStore>,
 }
 impl AppState {
     pub fn open(
@@ -135,6 +136,7 @@ impl AppState {
             communities,
             discord_key: Some(key),
             demo: false,
+            rooms: Some(crate::rooms::RoomStore::new(dir.join("dice-rooms.sqlite"))?),
         })
     }
     pub fn resolve(&self, secret: &str) -> Result<&Community> {

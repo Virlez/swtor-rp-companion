@@ -23,6 +23,7 @@ fn state(s: Store) -> AppState {
         communities: [("guild".into(), Community::new(guild, s))].into(),
         demo: false,
         discord_key: None,
+        rooms: None,
     }
 }
 

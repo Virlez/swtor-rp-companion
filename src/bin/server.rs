@@ -39,6 +39,7 @@ async fn main() -> Result<()> {
             communities: [("demo".into(), Community::new(guild, store))].into(),
             demo: true,
             discord_key: None,
+            rooms: None,
         }
     } else {
         let guilds = config(
@@ -61,6 +62,17 @@ async fn main() -> Result<()> {
             var("NEXUS_LEGACY_GUILD_ID"),
         )?
     };
+    if let Some(rooms) = state.rooms.clone() {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(600));
+            loop {
+                tick.tick().await;
+                let rooms = rooms.clone();
+                // Do not log guest names, invite codes, tokens or room histories.
+                let _ = tokio::task::spawn_blocking(move || rooms.purge()).await;
+            }
+        });
+    }
     let listener = tokio::net::TcpListener::bind(addr).await?;
     println!("Nexus RP : http://{addr}");
     axum::serve(listener, router(Arc::new(state))).await?;

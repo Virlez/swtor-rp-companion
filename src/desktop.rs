@@ -95,7 +95,7 @@ const SHARED: &str = match option_env!("NEXUS_SHARED_URL") {
     None => "",
 };
 const EXPIRED: &str = "Session terminée, relance /lier";
-fn origin(raw: &str) -> Result<String> {
+pub(crate) fn origin(raw: &str) -> Result<String> {
     let url = reqwest::Url::parse(raw).context("Adresse du service invalide")?;
     ensure!(
         url.scheme() == "https"
@@ -2457,7 +2457,7 @@ impl App {
                         let active = self.active_character();
                         let name = active.map(|c| c.name.clone()).unwrap_or_default();
                         let observer = active.map(|_| self.observer());
-                        self.dice.show(&mut pane, observer, &name);
+                        self.dice.show(&mut pane, observer, &name, &self.client.url);
                     }
                     _ => {
                         egui::ScrollArea::vertical().show(&mut pane, |ui| self.places_ui(ui));
@@ -2938,6 +2938,7 @@ impl eframe::App for App {
         let observer = self.active_character().map(|_| self.observer());
         self.dice.synchronize(observer);
         self.dice.poll();
+        self.dice.room_tick(ctx);
         for event in self.hotkeys.poll() {
             match event.action {
                 1 if self.calibration.is_none()

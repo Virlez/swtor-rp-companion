@@ -13,7 +13,7 @@ default-run = "nexus-desktop"
 default = ["desktop", "server"]
 desktop = ["dice", "dep:eframe", "dep:rfd", "dep:directories", "dep:raw-window-handle", "dep:semver"]
 dice = ["dep:rollz-core", "dep:tokio"]
-server = ["dep:axum", "dep:tokio", "dep:ed25519-dalek", "dep:hex"]
+server = ["dice", "dep:axum", "dep:tokio", "dep:ed25519-dalek", "dep:hex"]
 
 [dependencies]
 anyhow = "1"

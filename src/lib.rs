@@ -18,6 +18,12 @@ pub mod model;
 pub mod notebook;
 #[cfg(feature = "desktop")]
 pub mod ocr;
+#[cfg(feature = "desktop")]
+mod room_ui;
+#[cfg(feature = "dice")]
+pub mod rooms;
+#[cfg(feature = "server")]
+mod rooms_api;
 pub mod store;
 #[cfg(feature = "desktop")]
 pub mod theme;
