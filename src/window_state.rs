@@ -165,14 +165,37 @@ mod native {
         use super::*;
         use windows::{
             core::w,
-            Win32::UI::WindowsAndMessaging::{
-                CreateWindowExW, DestroyWindow, SendMessageW, SIZE_RESTORED, WINDOW_EX_STYLE,
-                WINDOW_STYLE,
+            Win32::{
+                Foundation::RECT,
+                UI::{
+                    HiDpi::{
+                        SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
+                        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                    },
+                    WindowsAndMessaging::{
+                        CreateWindowExW, DestroyWindow, SendMessageW, SIZE_RESTORED,
+                        WINDOW_EX_STYLE, WINDOW_STYLE,
+                    },
+                },
             },
         };
 
+        struct ThreadDpiContext(DPI_AWARENESS_CONTEXT);
+        impl Drop for ThreadDpiContext {
+            fn drop(&mut self) {
+                // Restore this test thread's prior context even when an assertion fails.
+                let _ = unsafe { SetThreadDpiAwarenessContext(self.0) };
+            }
+        }
+
         #[test]
         fn native_window_messages_drive_recovery_and_hook_survives_window_destruction() {
+            // WM_DPICHANGED is meaningful only for a per-monitor-aware window. Isolate the
+            // test from the process DPI defaults used concurrently by the native render test.
+            let previous =
+                unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+            assert!(!previous.0.is_null(), "set per-monitor test DPI context");
+            let _dpi = ThreadDpiContext(previous);
             // An invisible native test window exercises the real subclass, without user input.
             let hwnd = unsafe {
                 CreateWindowExW(
@@ -226,10 +249,24 @@ mod native {
                     SendMessageW(hwnd, WM_ACTIVATE, WPARAM(1), LPARAM(0));
                 }
                 assert_eq!(hook.begin_frame(), FrameAction::Refresh);
+                // Windows expects both axes to contain a nonzero DPI and lParam to
+                // point to a live suggested window rectangle. A null/zero fixture
+                // is not a valid WM_DPICHANGED notification.
+                let suggested = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1080,
+                    bottom: 760,
+                };
                 unsafe {
-                    SendMessageW(hwnd, WM_DPICHANGED, WPARAM(0), LPARAM(0));
+                    SendMessageW(
+                        hwnd,
+                        WM_DPICHANGED,
+                        WPARAM(144 | (144 << 16)),
+                        LPARAM((&suggested as *const RECT) as isize),
+                    );
                 }
-                assert_eq!(hook.begin_frame(), FrameAction::Refresh);
+                assert_eq!(hook.begin_frame(), FrameAction::Refresh, "DPI change");
             }
             unsafe {
                 DestroyWindow(hwnd).unwrap();

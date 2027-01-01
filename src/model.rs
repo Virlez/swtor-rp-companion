@@ -1,6 +1,19 @@
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
+/// Only explicitly selected, static business messages may cross an API boundary.
+#[derive(Debug)]
+pub(crate) struct UserMessage(pub &'static str);
+
+impl std::fmt::Display for UserMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for UserMessage {}
+
+pub const PAGE_SIZE: usize = 25;
+
 pub fn key(s: &str) -> String {
     s.trim().nfc().collect::<String>().to_lowercase()
 }
@@ -13,6 +26,7 @@ pub struct Identity {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Character {
     #[serde(default)]
     pub id: String,
@@ -21,8 +35,10 @@ pub struct Character {
     pub name: String,
     pub server: String,
     #[serde(default)]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub rp: String,
     #[serde(default)]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub hrp: String,
     #[serde(default)]
     pub hidden: bool,
@@ -42,6 +58,7 @@ pub fn refreshed_target(characters: &[Character], target: &Character) -> Charact
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Place {
     #[serde(default)]
     pub id: String,
@@ -55,6 +72,7 @@ pub struct Place {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Scene {
     #[serde(default)]
     pub id: String,

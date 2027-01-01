@@ -1,0 +1,3 @@
+# Rooms extensibles et scènes accessibles par invitation
+
+Demandes d'Andrea : base de transport générique au-delà des jets, liaison scène-room, code de scène utilisable hors Discord, case à la création pour créer la room automatiquement. Choix : journal typé (premier type dice.roll), API rétrocompatible et migration additive sans reconstruire les données. Association sur même instance, autorisation conjointe organisateur de scène/hôte de room ; code invité temporaire et porteur de droits sur cette scène seulement. Aucun accès communautaire conféré, room indépendante (membres invités via code room ou droit de scène). Option auto-room retourne accès d'hôte et compense une création partielle. Pas de nouveau type d'événement arbitraire, pas de déploiement production.

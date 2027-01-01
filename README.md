@@ -87,7 +87,7 @@ Dans le prototype communautaire et, pour les données fictives, dans la démo :
 - Scènes publiques et privées sur invitation ; leur titre reste visible, leur lieu, leur description et leurs participants restent protégés.
 - Déclaration de présence par personnage, avec expiration ; un personnage participe à une scène à la fois.
 - Lieux et menus : création par la modération, modification par la modération ou les responsables désignés.
-- En mode communautaire : connexion avec un code Discord privé à usage unique (5 minutes) ; session de 24 heures.
+- En mode communautaire : connexion Discord OAuth2 par navigateur avec reprise automatique sur Windows ; code privé `/lier` à usage unique (5 minutes, session de secours de 24 heures).
 
 L’application reste externe au jeu, sans injection dans le processus SWTOR.
 
@@ -121,9 +121,9 @@ Dans un autre terminal, lancer le service :
 cargo run --locked --no-default-features --features server --bin nexus-server
 ```
 
-Par défaut : `127.0.0.1:8765`. Les données partagées sont dans `data/community.sqlite`. Une démo API locale est disponible avec `--demo` ; cette option ne peut pas écouter sur une adresse non locale.
+Par défaut : `127.0.0.1:8765`. Chaque guilde a son propre fichier SQLite. Voir [Nexus partagé, serveur autonome et migration](docs/HEBERGEMENT.md) avant le démarrage. Une démo API locale est disponible avec `--demo` ; cette option ne peut pas écouter sur une adresse non locale.
 
-Configurer une application Discord, un serveur de test et une URL HTTPS pour les interactions : [guide Discord](docs/DISCORD.md). Le bot n’a pas besoin de lire les messages. Les fiches existantes dans les salons sont à reprendre manuellement dans ce prototype.
+Configurer une application Discord, un serveur de test et une URL HTTPS pour les interactions : [guide Discord](docs/DISCORD.md) et [connexion OAuth2](docs/DISCORD_OAUTH.md). Le bot n’a pas besoin de lire les messages. Les fiches existantes dans les salons sont à reprendre manuellement dans ce prototype.
 
 Les membres sans overlay peuvent créer/modifier/consulter leurs fiches, créer/rejoindre les scènes et consulter les lieux directement dans Discord. Les carnets privés locaux restent réservés à l’application.
 
@@ -135,14 +135,14 @@ Les membres sans overlay peuvent créer/modifier/consulter leurs fiches, créer/
 | Fiches personnelles et notes | `private.sqlite` sur le PC |
 | Notes d’événement | `private.sqlite` sur le PC, dans l’onglet **Notes d’événement** |
 | Identité active, zones OCR, apparence et positions de fenêtre | `settings.json` dans le profil local |
-| Cache des fiches publiques et session du mode communautaire | `settings.json` dans le profil `community` |
+| Fiches publiques et session communautaire | En mémoire uniquement |
 | Export du carnet actif | Fichier JSON choisi par l’utilisateur |
 
 Sous Windows, la racine habituelle est `%LOCALAPPDATA%\NexusRP\NexusRP\data`, avec les sous-dossiers `local` (alpha), `demo` et `community`. **Options → Paramètres… → Données locales** indique le chemin effectivement utilisé. Une ancienne démo passée en profil sans exemples peut être reprise par l’alpha si aucun profil `local` n’existe encore.
 
 L’export JSON contient seulement les fiches du carnet du personnage actif : il n’inclut ni les notes d’événement ni les réglages. Pour une sauvegarde complète, quitter Nexus puis copier le dossier du profil, notamment `private.sqlite` et `settings.json`. Voir les étapes de restauration dans le [guide alpha](docs/ALPHA.md).
 
-Les données privées ne sont ni chiffrées ni synchronisées. Le jeton communautaire est stocké localement en clair pour ce prototype. Ne pas partager le dossier de données ni les exports.
+Les données privées ne sont ni chiffrées ni synchronisées. Les sauvegardes des anciens réglages peuvent contenir un ancien jeton en clair. Ne pas partager le dossier de données ni les exports.
 
 L’identité en jeu est fixe après création : serveur + nom exact. Les renommages, transferts, arbitrages de propriété et migrations de carnets restent à concevoir. Le serveur ne vérifie pas encore la possession réelle d’un personnage SWTOR ; la modération gère les contestations.
 
@@ -174,3 +174,27 @@ Copyright (c) 2026 Andrea Ivaldi (Virlez) et les contributeurs de Nexus RP.
 Le code et la documentation propres à Nexus RP sont sous **GNU GPL version 3 uniquement** (`GPL-3.0-only`) ; le texte complet est dans [LICENSE](LICENSE). La redistribution d’une version modifiée doit conserver la GPLv3 et fournir le code source correspondant selon ses conditions. L’usage commercial reste autorisé.
 
 Les dépendances conservent leurs licences respectives. Cette licence ne couvre pas les marques ni les contenus de SWTOR ou Star Wars appartenant à des tiers. Nexus RP est un projet communautaire indépendant.
+
+### Dés personnels Rollz
+
+L’onglet **Dés · Rollz**, également accessible depuis **Dés** dans la mini-barre,
+réutilise [Rollz Core v0.1.0](https://github.com/Virlez/rollz-core/releases/tag/v0.1.0) en Rust natif.
+Les formules, favoris et les 30 derniers jets sont propres au personnage actif,
+enregistrés dans `private.sqlite` sans envoi communautaire. La mini-barre affiche
+le total pendant huit secondes sans restaurer la fenêtre ni prendre le focus.
+
+Par défaut, le jet utilise le générateur cryptographique local (fonctionne sans Internet).
+Un opérateur peut définir `NEXUS_ROLLZ_CONTACT` à un contact public approprié pour
+permettre les modes RANDOM.ORG strict ou avec secours crypto, signalé par résultat.
+Aucune adresse personnelle n’est intégrée. Les sauvegardes complètes du profil
+incluent les dés ; l’export JSON du carnet privé ne les inclut pas.
+
+### Rooms de dés indépendantes de Discord
+
+Dans l'onglet **Dés · Rollz → Room**, crée une room ou rejoins-la avec un code
+de dix caractères et un pseudo RP, sans compte Discord. **Copier l'invitation**
+inclut l'origine du service pour les joueurs qui n'ont pas la même configuration.
+Choisis **Lancer dans la room** pour un jet calculé côté serveur et visible par
+ses participants ; **Lancer en privé** reste local. La mini-barre affiche aussi
+les jets reçus des autres joueurs sans ouvrir la fenêtre principale.
+Voir [Rooms : usage, confidentialité et recette](docs/ROLLZ_ROOMS.md).

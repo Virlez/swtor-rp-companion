@@ -1,7 +1,14 @@
 use anyhow::{Context, Result};
 fn main() -> Result<()> {
     let app = std::env::var("DISCORD_APPLICATION_ID").context("DISCORD_APPLICATION_ID requis")?;
-    let guild = std::env::var("DISCORD_GUILD_ID").context("DISCORD_GUILD_ID requis")?;
+    let guild = std::env::args()
+        .nth(1)
+        .context("Identifiant de guilde requis en argument")?;
+    anyhow::ensure!(
+        nexus_rp::community::snowflake(&guild) && nexus_rp::community::snowflake(&app),
+        "Identifiant invalide"
+    );
+    eprintln!("Remplacement des commandes de {app} dans la guilde {guild}");
     let token = std::env::var("DISCORD_BOT_TOKEN").context("DISCORD_BOT_TOKEN requis")?;
     let response = reqwest::blocking::Client::new()
         .put(format!(
