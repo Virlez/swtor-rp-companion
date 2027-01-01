@@ -231,6 +231,7 @@ async fn expired_rooms_revoke_all_guests_and_purge_history() {
         discord_key: None,
         demo: false,
         rooms: Some(store.clone()),
+        oauth: None,
     });
     let app = router(state);
     let (_, host) = call(

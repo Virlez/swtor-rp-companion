@@ -103,6 +103,7 @@ pub struct AppState {
     pub discord_key: Option<String>,
     pub demo: bool,
     pub rooms: Option<crate::rooms::RoomStore>,
+    pub oauth: Option<crate::oauth::OAuthService>,
 }
 impl AppState {
     pub fn open(
@@ -136,6 +137,7 @@ impl AppState {
             communities,
             discord_key: Some(key),
             demo: false,
+            oauth: None,
             rooms: Some(crate::rooms::RoomStore::new(dir.join("dice-rooms.sqlite"))?),
         })
     }

@@ -24,6 +24,7 @@ fn state(s: Store) -> AppState {
         demo: false,
         discord_key: None,
         rooms: None,
+        oauth: None,
     }
 }
 

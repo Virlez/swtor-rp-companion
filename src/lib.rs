@@ -4,6 +4,8 @@ pub mod api;
 pub mod calibration;
 #[cfg(feature = "server")]
 pub mod community;
+#[cfg(feature = "server")]
+pub mod oauth;
 #[cfg(feature = "desktop")]
 pub mod desktop;
 #[cfg(feature = "dice")]

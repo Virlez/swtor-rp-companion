@@ -23,7 +23,7 @@ async fn main() -> Result<()> {
     let demo = env::args().any(|a| a == "--demo");
     let addr = address(var("NEXUS_BIND"), var("PORT"))?;
     let dir = PathBuf::from(var("NEXUS_DATA").unwrap_or("data".into()));
-    let state = if demo {
+    let mut state = if demo {
         ensure!(
             addr.ip().is_loopback() && var("PORT").is_none(),
             "Démo locale uniquement"
@@ -40,6 +40,7 @@ async fn main() -> Result<()> {
             demo: true,
             discord_key: None,
             rooms: None,
+            oauth: None,
         }
     } else {
         let guilds = config(
@@ -62,6 +63,9 @@ async fn main() -> Result<()> {
             var("NEXUS_LEGACY_GUILD_ID"),
         )?
     };
+    if !demo {
+        state.oauth = nexus_rp::oauth::OAuthService::from_env()?;
+    }
     if let Some(rooms) = state.rooms.clone() {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(600));

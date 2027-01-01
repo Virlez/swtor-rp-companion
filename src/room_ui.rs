@@ -599,6 +599,7 @@ mod tests {
             discord_key: None,
             demo: false,
             rooms: Some(RoomStore::new(temp.path().join("rooms.sqlite")).unwrap()),
+            oauth: None,
         });
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();

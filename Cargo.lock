@@ -2122,6 +2122,7 @@ version = "0.1.0-alpha.2"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "directories",
  "ed25519-dalek",
  "eframe",
@@ -2131,6 +2132,7 @@ dependencies = [
  "raw-window-handle",
  "reqwest",
  "rfd",
+ "ring",
  "rollz-core",
  "rusqlite",
  "semver",

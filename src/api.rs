@@ -101,7 +101,9 @@ pub fn router(state: Arc<AppState>) -> Router {
     if state.demo {
         r = r.route("/auth/demo", post(demo));
     }
-    r = r.merge(crate::rooms_api::routes());
+    r = r
+        .merge(crate::rooms_api::routes())
+        .merge(crate::oauth::routes());
     r.layer(DefaultBodyLimit::max(64 * 1024)).with_state(state)
 }
 async fn health(State(s): State<Arc<AppState>>) -> Json<Value> {
