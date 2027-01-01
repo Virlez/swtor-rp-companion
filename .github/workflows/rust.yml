@@ -17,6 +17,19 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo test --locked --no-default-features --features server --all-targets
       - run: cargo clippy --locked --no-default-features --features server --all-targets -- -D warnings
+  community-desktop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test desktop community boundaries on Linux
+        run: |
+          set -o pipefail
+          cargo test --locked --lib community_desktop_tests | tee "$RUNNER_TEMP/desktop-tests.log"
+          for test in transition_preserves_notes_and_rejects_late_results local_and_demo_keep_distinct_profiles_and_no_network require_an_origin_and_keep_http_local oauth_login_and_renewal_preserve_character_and_reject_identity_switch; do
+            grep -F "community_desktop_tests::${test} ... ok" "$RUNNER_TEMP/desktop-tests.log"
+          done
   windows:
     runs-on: windows-latest
     env:
