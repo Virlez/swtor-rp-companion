@@ -188,3 +188,13 @@ Un opérateur peut définir `NEXUS_ROLLZ_CONTACT` à un contact public appropri�
 permettre les modes RANDOM.ORG strict ou avec secours crypto, signalé par résultat.
 Aucune adresse personnelle n’est intégrée. Les sauvegardes complètes du profil
 incluent les dés ; l’export JSON du carnet privé ne les inclut pas.
+
+### Rooms de dés indépendantes de Discord
+
+Dans l'onglet **Dés · Rollz → Room**, crée une room ou rejoins-la avec un code
+de dix caractères et un pseudo RP, sans compte Discord. **Copier l'invitation**
+inclut l'origine du service pour les joueurs qui n'ont pas la même configuration.
+Choisis **Lancer dans la room** pour un jet calculé côté serveur et visible par
+ses participants ; **Lancer en privé** reste local. La mini-barre affiche aussi
+les jets reçus des autres joueurs sans ouvrir la fenêtre principale.
+Voir [Rooms : usage, confidentialité et recette](docs/ROLLZ_ROOMS.md).
