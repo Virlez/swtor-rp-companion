@@ -487,3 +487,31 @@ fn oauth_device_session_is_short_rotatable_and_revocable() {
     assert!(store.authenticate(&renewed.token).is_err());
     assert!(store.renew_oauth(&first.device, &user.id, "bad").is_err());
 }
+
+#[test]
+fn oauth_logout_and_expired_device_do_not_leave_a_reusable_credential() {
+    use nexus_rp::{model::Identity, store::Store};
+    let t = tempfile::tempdir().unwrap();
+    let path = t.path().join("guild.sqlite");
+    let store = Store::community(&path, "123", false).unwrap();
+    let user = Identity {
+        id: "789".into(),
+        name: "Pilot".into(),
+        moderator: false,
+    };
+    let first = store.issue_oauth(&user, "encrypted").unwrap();
+    store.logout(&first.token).unwrap();
+    assert!(store.oauth_device(&first.device).is_err());
+    let next = store.issue_oauth(&user, "encrypted").unwrap();
+    store.logout_oauth(&next.device).unwrap();
+    assert!(store.authenticate(&next.token).is_err());
+    let last = store.issue_oauth(&user, "encrypted").unwrap();
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute("UPDATE oauth_devices SET absolute=0", [])
+        .unwrap();
+    assert!(store.oauth_device(&last.device).is_err());
+    assert!(store
+        .renew_oauth(&last.device, &user.id, "encrypted")
+        .is_err());
+}

@@ -229,8 +229,12 @@ impl Store {
             .context("Session expirée ou invalide ; relance /lier")
     }
     pub fn logout(&self, token: &str) -> Result<()> {
-        self.db()?
-            .execute("DELETE FROM tokens WHERE hash=?1", [hash(token)])?;
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let h = hash(token);
+        tx.execute("DELETE FROM oauth_devices WHERE session=?1", [&h])?;
+        tx.execute("DELETE FROM tokens WHERE hash=?1", [&h])?;
+        tx.commit()?;
         Ok(())
     }
     #[cfg(feature = "server")]

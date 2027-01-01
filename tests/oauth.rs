@@ -117,4 +117,34 @@ async fn oauth_start_has_separate_state_ticket_and_pkce_and_disabled_is_closed()
         .0,
         StatusCode::OK
     );
+    // Regression from the Chromium cancellation/replay tour: a refusal is final for this ticket.
+    let callback = format!(
+        "/auth/oauth/callback?state={}&error=access_denied&iss=https%3A%2F%2Fdiscord.com",
+        q["state"]
+    );
+    assert_eq!(
+        call(&app, "GET", &callback, Value::Null).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(&app, "POST", "/auth/oauth/poll", json!({"ticket":ticket}))
+            .await
+            .1["status"],
+        "failed"
+    );
+    assert_eq!(
+        call(&app, "GET", &callback, Value::Null).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            "/auth/oauth/claim",
+            json!({"ticket":ticket,"guild":"123"})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
 }

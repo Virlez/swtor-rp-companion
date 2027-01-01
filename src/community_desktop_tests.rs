@@ -177,3 +177,41 @@ fn require_an_origin_and_keep_http_local() {
     );
     assert!(origin("http://[::1]:8765").is_ok());
 }
+
+#[test]
+fn oauth_login_and_renewal_preserve_character_and_reject_identity_switch() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let dir = root.path().join("community");
+    std::fs::create_dir(&dir).unwrap();
+    let mut config = Config::default();
+    config.updates.check_on_startup = false;
+    std::fs::write(
+        dir.join("settings.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let mut app = App::new_at(&cc, LaunchMode::Community, root.path()).unwrap();
+    let url = "http://127.0.0.1:9";
+    let device = format!("123.{}", "Z".repeat(48));
+    let session = json!({"token":"123.initial","device":device,"guild":"123","community":"Test","user_id":"789","expires":crate::store::now()+900});
+    let payload = json!({"session":session,"user":{"id":"789","name":"Pilot","moderator":false,"guild":"123","community":"Test"},"characters":[{"id":"actor","name":"Pilot","server":"S","owner":"789"}],"scenes":[],"places":[]});
+    app.received(&ctx, Job::OAuthLogin(url.into()), payload)
+        .unwrap();
+    assert_eq!(app.client.token, "123.initial");
+    assert_eq!(app.config.active, "actor");
+    assert_eq!(app.resume.as_ref().unwrap().device, device);
+    let observer = app.observer();
+    let next = json!({"token":"123.renewed","device":device,"guild":"123","user_id":"789","expires":crate::store::now()+900});
+    app.received(&ctx, Job::OAuthRenew, next.clone()).unwrap();
+    assert_eq!(app.client.token, "123.renewed");
+    assert_eq!(app.observer(), observer);
+    let mut wrong = next;
+    wrong["user_id"] = json!("456");
+    wrong["token"] = json!("123.wrong");
+    assert!(app.received(&ctx, Job::OAuthRenew, wrong).is_err());
+    assert_eq!(app.client.token, "123.renewed");
+    let raw = std::fs::read_to_string(dir.join("settings.json")).unwrap();
+    assert!(!raw.contains(&device) && !raw.contains("123.renewed"));
+}

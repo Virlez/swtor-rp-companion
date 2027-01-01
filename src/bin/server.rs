@@ -64,7 +64,12 @@ async fn main() -> Result<()> {
         )?
     };
     if !demo {
-        state.oauth = nexus_rp::oauth::OAuthService::from_env()?;
+        match nexus_rp::oauth::OAuthService::from_env() {
+            Ok(oauth) => state.oauth = oauth,
+            Err(_) => eprintln!(
+                "OAuth Discord désactivé : vérifier les quatre variables ; /lier reste disponible"
+            ),
+        }
     }
     if let Some(rooms) = state.rooms.clone() {
         tokio::spawn(async move {

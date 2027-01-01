@@ -214,6 +214,10 @@ enum Job {
     Mutation,
     Scene,
     Login(String),
+    OAuthStart(String),
+    OAuthPoll(String),
+    OAuthLogin(String),
+    OAuthRenew,
     Directory(u32, String),
     Detail(String),
     Ocr(OcrSubject),
@@ -505,6 +509,9 @@ pub struct App {
     service_url: String,
     shared: bool,
     expires: i64,
+    oauth_pending: Option<crate::oauth_client::Pending>,
+    resume: Option<crate::oauth_client::Resume>,
+    renew_after: Instant,
     directory: Vec<Character>,
     page: u32,
     rect_text: String,
@@ -620,6 +627,9 @@ impl App {
             service_url: config.url.clone(),
             shared: true,
             expires: 0,
+            oauth_pending: None,
+            resume: None,
+            renew_after: Instant::now(),
             directory: vec![],
             page: 0,
             dir,
@@ -639,7 +649,7 @@ impl App {
             status: if alpha {
                 "Alpha · profil local"
             } else {
-                "Lie ton compte avec /lier sur Discord, puis ouvre les paramètres."
+                "Connecte-toi avec Discord dans les paramètres (ou utilise /lier)."
             }
             .into(),
             busy: false,
@@ -683,6 +693,15 @@ impl App {
                 }
             }
             this.persist()?;
+            match crate::oauth_client::load(&this.dir) {
+                Ok(Some(saved)) => {
+                    this.shared = !SHARED.is_empty() && saved.url == SHARED;
+                    this.service_url = saved.url.clone();
+                    this.resume = Some(saved);
+                }
+                Ok(None) => {}
+                Err(_) => this.status = "Connexion mémorisée indisponible ; reconnecte-toi.".into(),
+            }
         }
         if mode == LaunchMode::Demo {
             this.refresh(&cc.egui_ctx);
@@ -764,16 +783,37 @@ impl App {
         self.work(ctx, Job::Refresh, move || c.snapshot())
     }
     fn disconnect(&mut self, ctx: &egui::Context) -> bool {
+        self.reset_session(ctx, true)
+    }
+    fn reset_session(&mut self, ctx: &egui::Context, revoke_device: bool) -> bool {
+        self.oauth_pending = None;
+        let oauth = self.resume.is_some();
+        let mut clear_failed = false;
+        if revoke_device {
+            if let Some(device) = self.resume.take() {
+                std::thread::spawn(move || {
+                    let _ = crate::oauth_client::post(
+                        &device.url,
+                        "logout",
+                        json!({"device":device.device}),
+                    );
+                });
+            }
+            // Do not allow automatic reconnection after explicit logout.
+            if self.client.online && self.client.demo.is_none() {
+                clear_failed = crate::oauth_client::clear(&self.dir).is_err();
+            }
+        }
         let saved = self.save_note();
         self.event_notes.save_pending(&self.book);
         // Les anciens producteurs ne peuvent plus alimenter cette session.
         (self.tx, self.rx) = mpsc::channel();
         self.busy = false;
-        if self.hidden {
+        if self.hidden && revoke_device {
             self.hidden = false;
             self.window.reveal(ctx);
         }
-        if !self.client.token.is_empty() {
+        if !oauth && !self.client.token.is_empty() {
             let old = self.client.clone();
             std::thread::spawn(move || {
                 let _ = old.call("POST", "/auth/logout", Value::Null);
@@ -812,7 +852,10 @@ impl App {
         if let Err(e) = self.persist() {
             self.status = e.to_string();
         }
-        saved
+        if clear_failed {
+            self.status = "Impossible de supprimer la reprise locale ; utilise /revoquer sur Discord avant de relancer.".into();
+        }
+        saved && !clear_failed
     }
     fn login(&mut self, ctx: &egui::Context, url: String) {
         if !self.save_before_quit() {
@@ -825,7 +868,9 @@ impl App {
         let code = self.code.trim().to_owned();
         let previous = self.client.clone();
         self.client.token.clear();
-        self.disconnect(ctx);
+        if !self.disconnect(ctx) {
+            return;
+        }
         self.work(ctx, Job::Login(url.clone()), move || {
             if !previous.token.is_empty() {
                 let _ = previous.call("POST", "/auth/logout", Value::Null);
@@ -849,6 +894,114 @@ impl App {
             v["session"] = session;
             Ok(v)
         });
+    }
+    fn oauth_start(&mut self, ctx: &egui::Context, url: String) {
+        if self.busy || !self.save_before_quit() {
+            return;
+        }
+        if matches!(self.editor, Some(Editor::Private(_))) {
+            self.status = "Termine la fiche privée avant de changer de communauté.".into();
+            return;
+        }
+        if !self.disconnect(ctx) {
+            return;
+        }
+        self.work(ctx, Job::OAuthStart(url.clone()), move || {
+            crate::oauth_client::post(&url, "start", json!({}))
+        });
+    }
+    fn oauth_snapshot(url: &str, session: Value) -> Result<Value> {
+        let c = Client {
+            online: true,
+            url: origin(url)?,
+            token: session["token"]
+                .as_str()
+                .context("Session manquante")?
+                .into(),
+            demo: None,
+        };
+        let mut v = c.snapshot()?;
+        ensure!(
+            v["user"]["guild"] == session["guild"] && v["user"]["id"] == session["user_id"],
+            "Communauté ou identité incohérente"
+        );
+        v["session"] = session;
+        Ok(v)
+    }
+    fn oauth_claim(&mut self, ctx: &egui::Context, guild: String) {
+        let Some(p) = self.oauth_pending.take() else {
+            return;
+        };
+        self.work(ctx, Job::OAuthLogin(p.url.clone()), move || {
+            let session = crate::oauth_client::post(
+                &p.url,
+                "claim",
+                json!({"ticket":p.ticket,"guild":guild}),
+            )?;
+            // If initial snapshot fails, explicitly revoke the otherwise orphaned grant.
+            let device = session["device"].as_str().unwrap_or_default().to_owned();
+            let result = Self::oauth_snapshot(&p.url, session);
+            if result.is_err() && !device.is_empty() {
+                let _ = crate::oauth_client::post(&p.url, "logout", json!({"device":device}));
+            }
+            result
+        });
+    }
+    fn oauth_tick(&mut self, ctx: &egui::Context) {
+        if self.alpha || self.client.demo.is_some() {
+            return;
+        }
+        if let Some(p) = &mut self.oauth_pending {
+            if p.expires <= crate::store::now() {
+                self.oauth_pending = None;
+                self.status = "Autorisation expirée ; reconnecte-toi.".into();
+                return;
+            }
+            if p.guilds.is_empty() && p.next <= Instant::now() && !self.busy {
+                let url = p.url.clone();
+                let ticket = p.ticket.clone();
+                p.next = Instant::now() + Duration::from_secs(2);
+                self.work(ctx, Job::OAuthPoll(ticket.clone()), move || {
+                    crate::oauth_client::post(&url, "poll", json!({"ticket":ticket}))
+                });
+            }
+            ctx.request_repaint_after(Duration::from_secs(2));
+            return;
+        }
+        let Some(resume) = self.resume.clone() else {
+            return;
+        };
+        let now = crate::store::now();
+        if self.expires > 0 && self.expires <= now {
+            self.reset_session(ctx, false);
+            self.status = "Session arrivée à échéance ; reconnexion automatique.".into();
+        }
+        let needs_resume = self.client.token.is_empty();
+        if (needs_resume || self.expires - now <= 60)
+            && self.renew_after <= Instant::now()
+            && !self.busy
+        {
+            self.renew_after = Instant::now() + Duration::from_secs(30);
+            let job = if needs_resume {
+                Job::OAuthLogin(resume.url.clone())
+            } else {
+                Job::OAuthRenew
+            };
+            self.work(ctx, job, move || {
+                let session = crate::oauth_client::post(
+                    &resume.url,
+                    "refresh",
+                    json!({"device":resume.device}),
+                )?;
+                if needs_resume {
+                    Self::oauth_snapshot(&resume.url, session)
+                } else {
+                    Ok(session)
+                }
+            });
+        }
+        let deadline = (self.expires - now - 60).clamp(1, 60) as u64;
+        ctx.request_repaint_after(Duration::from_secs(deadline.min(30)));
     }
     fn search(&mut self, ctx: &egui::Context, page: u32) {
         let c = self.client.clone();
@@ -883,7 +1036,7 @@ impl App {
         self.work(ctx, Job::Mutation, move || c.call(&method, &path, data));
     }
     fn poll(&mut self, ctx: &egui::Context) {
-        if self.expires > 0 {
+        if self.resume.is_none() && self.expires > 0 {
             let left = self.expires - crate::store::now();
             if left <= 0 {
                 self.disconnect(ctx);
@@ -903,12 +1056,20 @@ impl App {
             }
             let result = result.and_then(|v| self.received(ctx, job, v).map_err(|e| e.to_string()));
             if let Err(e) = result {
-                if e == EXPIRED {
+                if e == crate::oauth_client::REAUTH {
                     self.disconnect(ctx);
+                } else if e == EXPIRED {
+                    if self.resume.is_some() {
+                        self.reset_session(ctx, false);
+                        self.renew_after = Instant::now();
+                    } else {
+                        self.disconnect(ctx);
+                    }
                 }
                 self.status = e;
             }
         }
+        self.oauth_tick(ctx);
     }
     fn received(&mut self, ctx: &egui::Context, job: Job, v: Value) -> Result<()> {
         match job {
@@ -983,6 +1144,97 @@ impl App {
                 self.scene = Some(serde_json::from_value(v)?);
                 self.status = "Scène actualisée.".into();
             }
+            Job::OAuthStart(url) => {
+                let browser = crate::oauth_client::authorization_url(
+                    v["url"].as_str().context("URL Discord absente")?,
+                )?;
+                let ticket = v["ticket"].as_str().context("Ticket absent")?.to_owned();
+                let expires = v["expires"].as_i64().context("Expiration absente")?;
+                ensure!(
+                    ticket.len() == 64
+                        && ticket.bytes().all(|b| b.is_ascii_alphanumeric())
+                        && expires > crate::store::now()
+                        && expires <= crate::store::now() + 310,
+                    "Ticket invalide"
+                );
+                self.oauth_pending = Some(crate::oauth_client::Pending {
+                    url,
+                    browser: browser.clone(),
+                    ticket,
+                    expires,
+                    next: Instant::now(),
+                    guilds: vec![],
+                });
+                ctx.open_url(egui::OpenUrl::new_tab(browser));
+                self.status = "Autorise Nexus dans ton navigateur, puis reviens ici.".into();
+            }
+            Job::OAuthPoll(ticket) => {
+                let Some(p) = &mut self.oauth_pending else {
+                    return Ok(());
+                };
+                if p.ticket != ticket {
+                    return Ok(());
+                }
+                match v["status"].as_str() {
+                    Some("pending") => self.status = "En attente de l’autorisation Discord…".into(),
+                    Some("failed") => {
+                        self.oauth_pending = None;
+                        self.status =
+                            "Connexion annulée ou communauté non autorisée ; réessaie.".into();
+                    }
+                    Some("ready") => {
+                        p.guilds = serde_json::from_value(v["guilds"].clone())?;
+                        ensure!(!p.guilds.is_empty(), "Aucune communauté autorisée");
+                        if p.guilds.len() == 1 {
+                            let guild = p.guilds[0].id.clone();
+                            self.oauth_claim(ctx, guild);
+                        } else {
+                            self.settings = true;
+                            self.status = "Sélectionne ta communauté.".into();
+                        }
+                    }
+                    _ => anyhow::bail!("Réponse OAuth invalide"),
+                }
+            }
+            Job::OAuthLogin(url) => {
+                let resume = crate::oauth_client::Resume::new(
+                    &url,
+                    v["session"]["device"].as_str().context("Reprise absente")?,
+                )?;
+                let expected = v["session"]["token"]
+                    .as_str()
+                    .context("Session absente")?
+                    .to_owned();
+                self.received(ctx, Job::Login(url), v)?;
+                ensure!(self.client.token == expected, "Session non installée");
+                self.resume = Some(resume.clone());
+                self.renew_after = Instant::now();
+                match crate::oauth_client::save(&self.dir, &resume) {
+                    Ok(true) => {}
+                    Ok(false) => self
+                        .status
+                        .push_str(" · Connexion conservée pendant ce lancement."),
+                    Err(_) => self
+                        .status
+                        .push_str(" · Impossible de mémoriser la connexion sur ce PC."),
+                }
+            }
+            Job::OAuthRenew => {
+                ensure!(
+                    v["guild"].as_str() == Some(self.config.guild.as_str())
+                        && v["user_id"].as_str() == Some(self.config.user.id.as_str())
+                        && v["device"].as_str() == self.resume.as_ref().map(|r| r.device.as_str()),
+                    "Renouvellement d’identité incohérent"
+                );
+                let expires = v["expires"].as_i64().context("Expiration absente")?;
+                ensure!(
+                    expires > crate::store::now() && expires <= crate::store::now() + 900,
+                    "Session invalide"
+                );
+                self.client.token = v["token"].as_str().context("Session absente")?.into();
+                self.expires = expires;
+                self.status = "Session Discord renouvelée.".into();
+            }
             Job::Login(url) => {
                 if !self.save_note() {
                     return Ok(());
@@ -996,7 +1248,7 @@ impl App {
                     expires > crate::store::now() && !guild.is_empty(),
                     "Session invalide"
                 );
-                self.disconnect(ctx);
+                self.reset_session(ctx, false);
                 self.client.url = origin(&url)?;
                 self.client.token = v["session"]["token"]
                     .as_str()
@@ -1888,9 +2140,22 @@ impl App {
                     ui.text_edit_singleline(&mut self.service_url);
                 }
                 let url=if self.shared{SHARED}else{self.service_url.trim()}.to_owned();
-                ui.label("Code privé reçu avec /lier sur Discord");
+                if self.oauth_pending.is_some() {
+                    let guilds=self.oauth_pending.as_ref().map(|p|p.guilds.clone()).unwrap_or_default();
+                    if guilds.is_empty(){ui.label("Autorise Nexus dans ton navigateur.");if let Some(p)=&self.oauth_pending {if ui.button("Rouvrir Discord").clicked(){ctx.open_url(egui::OpenUrl::new_tab(p.browser.clone()));}}}
+                    else{ui.strong("Choisis une communauté");for g in guilds {if ui.add_enabled(!self.busy,egui::Button::new(g.name)).clicked(){self.oauth_claim(ctx,g.id);}}}
+                    if ui.button("Annuler la connexion").clicked(){self.oauth_pending=None;self.status="Connexion annulée.".into();}
+                }else if self.client.token.is_empty() {
+                    if ui.add_enabled(!self.busy && origin(&url).is_ok(),egui::Button::new("Se connecter avec Discord")).clicked(){self.oauth_start(ctx,url.clone());}
+                    #[cfg(windows)]
+                ui.small("La connexion OAuth se renouvelle automatiquement entre deux lancements.");
+                #[cfg(not(windows))]
+                ui.small("La connexion OAuth se renouvelle pendant ce lancement.");
+                }
+                ui.separator();
+                ui.label("Code privé reçu avec /lier sur Discord (secours)");
                 ui.add(egui::TextEdit::singleline(&mut self.code).password(true));
-                if ui.add_enabled(!self.code.trim().is_empty() && origin(&url).is_ok(),egui::Button::new("Lier Discord")).clicked(){
+                if ui.add_enabled(!self.busy && !self.code.trim().is_empty() && origin(&url).is_ok(),egui::Button::new("Lier Discord")).clicked(){
                     self.login(ctx,url);
                 }
             }

@@ -4,8 +4,6 @@ pub mod api;
 pub mod calibration;
 #[cfg(feature = "server")]
 pub mod community;
-#[cfg(feature = "server")]
-pub mod oauth;
 #[cfg(feature = "desktop")]
 pub mod desktop;
 #[cfg(feature = "dice")]
@@ -18,6 +16,10 @@ pub mod discord;
 mod event_notes;
 pub mod model;
 pub mod notebook;
+#[cfg(feature = "server")]
+pub mod oauth;
+#[cfg(feature = "desktop")]
+mod oauth_client;
 #[cfg(feature = "desktop")]
 pub mod ocr;
 #[cfg(feature = "desktop")]

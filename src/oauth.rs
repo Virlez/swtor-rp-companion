@@ -524,11 +524,7 @@ async fn callback(State(s): State<Arc<AppState>>, Query(q): Query<Callback>) -> 
     let Some((ticket, verifier)) = o.begin_callback(&state) else {
         return callback_page(false);
     };
-    let ready = if q.error.is_none()
-        && q.iss
-            .as_deref()
-            .is_none_or(|iss| iss == "https://discord.com")
-    {
+    let ready = if q.error.is_none() && q.iss.as_deref() == Some("https://discord.com") {
         if let Some(code) = q.code.filter(|c| !c.is_empty() && c.len() <= 2048) {
             o.authorize(&code, &verifier, &s).await
         } else {
@@ -688,8 +684,10 @@ async fn logout(State(s): State<Arc<AppState>>, Json(t): Json<Device>) -> Respon
     let Ok(c) = s.resolve(&t.device) else {
         return unauthorized();
     };
-    let _ = c.store.logout_oauth(&t.device);
-    StatusCode::NO_CONTENT.into_response()
+    match c.store.logout_oauth(&t.device) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => temporary(),
+    }
 }
 
 #[cfg(test)]

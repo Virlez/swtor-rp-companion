@@ -19,6 +19,8 @@ Voir [Hébergement et reprise](HEBERGEMENT.md) pour le choix du service et les v
 cargo run --locked --no-default-features --features server --bin nexus-register-discord -- 111
 ```
 
+Pour éviter la saisie quotidienne de `/lier`, le [guide OAuth2](DISCORD_OAUTH.md) décrit la connexion dans le navigateur et la reprise sur Windows. Le code reste un secours.
+
 ## Commandes
 
 | Commande | Usage |

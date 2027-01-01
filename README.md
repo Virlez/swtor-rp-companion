@@ -87,7 +87,7 @@ Dans le prototype communautaire et, pour les données fictives, dans la démo :
 - Scènes publiques et privées sur invitation ; leur titre reste visible, leur lieu, leur description et leurs participants restent protégés.
 - Déclaration de présence par personnage, avec expiration ; un personnage participe à une scène à la fois.
 - Lieux et menus : création par la modération, modification par la modération ou les responsables désignés.
-- En mode communautaire : connexion avec un code Discord privé à usage unique (5 minutes) ; session de 24 heures.
+- En mode communautaire : connexion Discord OAuth2 par navigateur avec reprise automatique sur Windows ; code privé `/lier` à usage unique (5 minutes, session de secours de 24 heures).
 
 L’application reste externe au jeu, sans injection dans le processus SWTOR.
 
@@ -123,7 +123,7 @@ cargo run --locked --no-default-features --features server --bin nexus-server
 
 Par défaut : `127.0.0.1:8765`. Chaque guilde a son propre fichier SQLite. Voir [Nexus partagé, serveur autonome et migration](docs/HEBERGEMENT.md) avant le démarrage. Une démo API locale est disponible avec `--demo` ; cette option ne peut pas écouter sur une adresse non locale.
 
-Configurer une application Discord, un serveur de test et une URL HTTPS pour les interactions : [guide Discord](docs/DISCORD.md). Le bot n’a pas besoin de lire les messages. Les fiches existantes dans les salons sont à reprendre manuellement dans ce prototype.
+Configurer une application Discord, un serveur de test et une URL HTTPS pour les interactions : [guide Discord](docs/DISCORD.md) et [connexion OAuth2](docs/DISCORD_OAUTH.md). Le bot n’a pas besoin de lire les messages. Les fiches existantes dans les salons sont à reprendre manuellement dans ce prototype.
 
 Les membres sans overlay peuvent créer/modifier/consulter leurs fiches, créer/rejoindre les scènes et consulter les lieux directement dans Discord. Les carnets privés locaux restent réservés à l’application.
 
