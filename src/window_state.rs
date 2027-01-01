@@ -192,9 +192,8 @@ mod native {
         fn native_window_messages_drive_recovery_and_hook_survives_window_destruction() {
             // WM_DPICHANGED is meaningful only for a per-monitor-aware window. Isolate the
             // test from the process DPI defaults used concurrently by the native render test.
-            let previous = unsafe {
-                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
-            };
+            let previous =
+                unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
             assert!(!previous.0.is_null(), "set per-monitor test DPI context");
             let _dpi = ThreadDpiContext(previous);
             // An invisible native test window exercises the real subclass, without user input.
