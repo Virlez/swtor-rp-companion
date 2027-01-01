@@ -1,6 +1,19 @@
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
+/// Only explicitly selected, static business messages may cross an API boundary.
+#[derive(Debug)]
+pub(crate) struct UserMessage(pub &'static str);
+
+impl std::fmt::Display for UserMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for UserMessage {}
+
+pub const PAGE_SIZE: usize = 25;
+
 pub fn key(s: &str) -> String {
     s.trim().nfc().collect::<String>().to_lowercase()
 }

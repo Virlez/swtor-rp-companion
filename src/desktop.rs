@@ -135,6 +135,7 @@ impl Client {
                 ("GET", ["me"]) => Ok(serde_json::to_value(s.user(uid)?)?),
                 ("GET", ["characters"]) => Ok(serde_json::to_value(s.characters(uid)?)?),
                 ("GET", ["places"]) => Ok(serde_json::to_value(s.places(uid)?)?),
+                ("GET", ["places", id]) => Ok(serde_json::to_value(s.place(uid, id)?)?),
                 ("GET", ["scenes"]) => Ok(serde_json::to_value(s.scenes(uid)?)?),
                 ("GET", ["scenes", id]) => Ok(serde_json::to_value(s.scene(uid, id)?)?),
                 ("POST", ["characters"]) => {
@@ -209,10 +210,19 @@ impl Client {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Listing {
+    Scenes,
+    Places,
+}
+
 enum Job {
     Refresh,
     Mutation,
     Scene,
+    Place,
+    Page(Listing, u32),
+    Logout,
     Login(String),
     OAuthStart(String),
     OAuthPoll(String),
@@ -494,6 +504,10 @@ pub struct App {
     scenes: Vec<Scene>,
     places: Vec<Place>,
     scene: Option<Scene>,
+    scene_page: u32,
+    place_page: u32,
+    place: Option<Place>,
+    scene_place: Option<Place>,
     target: Option<Character>,
     note: PrivateEntry,
     tab: u8,
@@ -641,6 +655,10 @@ impl App {
             scenes: vec![],
             places: vec![],
             scene: None,
+            scene_page: 0,
+            place_page: 0,
+            place: None,
+            scene_place: None,
             target: None,
             note: PrivateEntry::default(),
             tab: 0,
@@ -782,6 +800,31 @@ impl App {
         }
         self.work(ctx, Job::Refresh, move || c.snapshot())
     }
+    fn explicit_logout(&mut self, ctx: &egui::Context) {
+        // Detach secrets before resetting local state. Only the original host sees them.
+        let old = self.client.clone();
+        let resume = self.resume.take();
+        self.client.token.clear();
+        let cleared = self.disconnect(ctx);
+        let revoke = move || {
+            let result = if let Some(device) = resume {
+                crate::oauth_client::post(&device.url, "logout", json!({"device":device.device}))
+            } else {
+                old.call("POST", "/auth/logout", Value::Null)
+            };
+            result.map_err(|_|anyhow::anyhow!("Déconnexion locale. Révocation serveur non confirmée. Demande à la modération d’utiliser /revoquer."))
+        };
+        if cleared {
+            self.work(ctx, Job::Logout, revoke);
+            self.status = "Déconnexion locale. Confirmation du serveur en attente…".into();
+        } else {
+            // Preserve a more urgent draft or local credential error.
+            std::thread::spawn(move || {
+                let _ = revoke();
+            });
+        }
+    }
+
     fn disconnect(&mut self, ctx: &egui::Context) -> bool {
         self.reset_session(ctx, true)
     }
@@ -832,6 +875,10 @@ impl App {
         self.query.clear();
         self.page = 0;
         self.scene = None;
+        self.scene_page = 0;
+        self.place_page = 0;
+        self.place = None;
+        self.scene_place = None;
         self.scenes.clear();
         self.places.clear();
         self.ocr_name = None;
@@ -1105,6 +1152,11 @@ impl App {
                 }
                 self.config.user = serde_json::from_value(v["user"].clone())?;
                 self.config.characters = serde_json::from_value(v["characters"].clone())?;
+                self.scene_page = 0;
+                self.place_page = 0;
+                self.scene_place = None;
+                self.place = None;
+                self.scene = None;
                 self.scenes = serde_json::from_value(v["scenes"].clone())?;
                 self.places = serde_json::from_value(v["places"].clone())?;
                 if self.active_character().is_none() {
@@ -1141,8 +1193,35 @@ impl App {
                 self.refresh(ctx);
             }
             Job::Scene => {
-                self.scene = Some(serde_json::from_value(v)?);
+                let (scene, place): (Scene, Option<Place>) = serde_json::from_value(v)?;
+                self.scene = Some(scene);
+                self.scene_place = place;
                 self.status = "Scène actualisée.".into();
+            }
+            Job::Logout => self.status = "Déconnexion confirmée par le serveur.".into(),
+            Job::Place => {
+                self.place = Some(serde_json::from_value(v)?);
+                self.status.clear();
+            }
+            Job::Page(list, page) => {
+                if page > 0 && v.as_array().is_some_and(Vec::is_empty) {
+                    self.status = "Fin de la liste.".into();
+                    return Ok(());
+                }
+                match list {
+                    Listing::Scenes => {
+                        self.scenes = serde_json::from_value(v)?;
+                        self.scene_page = page;
+                        self.scene = None;
+                        self.scene_place = None;
+                    }
+                    Listing::Places => {
+                        self.places = serde_json::from_value(v)?;
+                        self.place_page = page;
+                        self.place = None;
+                    }
+                }
+                self.status.clear();
             }
             Job::OAuthStart(url) => {
                 let browser = crate::oauth_client::authorization_url(
@@ -1771,6 +1850,40 @@ impl App {
         });
     }
 
+    fn list_controls(&mut self, ui: &mut egui::Ui, list: Listing) {
+        let (page, count, path) = match list {
+            Listing::Scenes => (self.scene_page, self.scenes.len(), "scenes"),
+            Listing::Places => (self.place_page, self.places.len(), "places"),
+        };
+        if self.client.demo.is_some() || (page == 0 && count < PAGE_SIZE) {
+            return;
+        }
+        let mut target = None;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!self.busy && page > 0, egui::Button::new("Précédente"))
+                .clicked()
+            {
+                target = Some(page - 1);
+            }
+            ui.label(format!("Page {}", page + 1));
+            if ui
+                .add_enabled(
+                    !self.busy && count == PAGE_SIZE && page < 100000,
+                    egui::Button::new("Suivante"),
+                )
+                .clicked()
+            {
+                target = Some(page + 1);
+            }
+        });
+        if let Some(next) = target {
+            let c = self.client.clone();
+            self.work(ui.ctx(), Job::Page(list, next), move || {
+                c.call("GET", &format!("/{path}?page={next}"), Value::Null)
+            });
+        }
+    }
     fn scenes_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 175.).max(150.);
@@ -1795,6 +1908,7 @@ impl App {
             });
         });
         ui.add_space(8.);
+        self.list_controls(ui, Listing::Scenes);
         if self.scenes.is_empty() {
             theme::card().show(ui, |ui| {
                 ui.label("Aucune scène pour le moment.");
@@ -1876,7 +1990,17 @@ impl App {
                 } else {
                     let c = self.client.clone();
                     self.work(ctx, Job::Scene, move || {
-                        c.call("GET", &format!("/scenes/{}", scene.id), Value::Null)
+                        let detail: Scene = serde_json::from_value(c.call(
+                            "GET",
+                            &format!("/scenes/{}", scene.id),
+                            Value::Null,
+                        )?)?;
+                        let place = if let Some(pid) = &detail.place_id {
+                            Some(c.call("GET", &format!("/places/{pid}"), Value::Null)?)
+                        } else {
+                            None
+                        };
+                        Ok(json!([detail, place]))
                     });
                 }
             }
@@ -1967,10 +2091,9 @@ impl App {
                     );
                 }
                 if let Some(p) = self
-                    .places
-                    .iter()
-                    .find(|p| Some(&p.id) == s.place_id.as_ref())
-                    .cloned()
+                    .scene_place
+                    .as_ref()
+                    .filter(|p| Some(&p.id) == s.place_id.as_ref())
                 {
                     ui.separator();
                     theme::caption(ui, "LE LIEU DE LA SCÈNE");
@@ -2007,6 +2130,7 @@ impl App {
             });
         });
         ui.add_space(8.);
+        self.list_controls(ui, Listing::Places);
         if self.places.is_empty() {
             theme::card().show(ui, |ui| {
                 ui.label("L’annuaire des lieux est encore vide.");
@@ -2016,22 +2140,36 @@ impl App {
         for p in self.places.clone() {
             theme::card().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                egui::CollapsingHeader::new(RichText::new(&p.name).size(18.).color(theme::GOLD))
-                    .id_salt(&p.id)
-                    .default_open(self.places.len() == 1)
-                    .show(ui, |ui| {
-                        ui.add_space(6.);
-                        ui.label(&p.description);
-                        ui.add_space(12.);
-                        theme::caption(ui, "MENU & INFORMATIONS RP");
-                        ui.label(&p.menu);
-                        if p.can_edit {
-                            ui.separator();
-                            if ui.button("Modifier le lieu et sa carte").clicked() {
-                                self.editor = Some(Editor::Place(p.clone()));
-                            }
+                ui.horizontal(|ui| {
+                    let active = self.place.as_ref().is_some_and(|open| open.id == p.id);
+                    if ui
+                        .add_enabled(
+                            !self.busy,
+                            egui::Button::new(if active { "Fermer" } else { "Ouvrir" }),
+                        )
+                        .clicked()
+                    {
+                        self.place = None;
+                        if !active {
+                            let c = self.client.clone();
+                            let id = p.id.clone();
+                            self.work(ui.ctx(), Job::Place, move || {
+                                c.call("GET", &format!("/places/{id}"), Value::Null)
+                            });
                         }
-                    });
+                    }
+                    ui.label(RichText::new(&p.name).size(18.).color(theme::GOLD));
+                });
+                if let Some(detail) = self.place.as_ref().filter(|item| item.id == p.id) {
+                    ui.add_space(6.);
+                    ui.label(&detail.description);
+                    ui.add_space(12.);
+                    theme::caption(ui, "MENU & INFORMATIONS RP");
+                    ui.label(&detail.menu);
+                    if detail.can_edit && ui.button("Modifier le lieu et sa carte").clicked() {
+                        self.editor = Some(Editor::Place(detail.clone()));
+                    }
+                }
             });
         }
     }
@@ -2048,7 +2186,7 @@ impl App {
                     Editor::Character(c)=>{ui.label("Ma fiche publique · identité fixe après création");ui.add_enabled(c.id.is_empty(),egui::TextEdit::singleline(&mut c.name).hint_text("Nom exact en jeu"));ui.add_enabled(c.id.is_empty(),egui::TextEdit::singleline(&mut c.server).hint_text("Serveur"));ui.label("RP observable");ui.add(egui::TextEdit::multiline(&mut c.rp).desired_rows(5).desired_width(f32::INFINITY));ui.label("Hors RP");ui.add(egui::TextEdit::multiline(&mut c.hrp).desired_rows(5).desired_width(f32::INFINITY));},
                     Editor::Private(e)=>{ui.label("Fiche strictement locale, propre à mon personnage actif");ui.add(egui::TextEdit::singleline(&mut e.name).hint_text("Nom exact en jeu"));ui.add(egui::TextEdit::singleline(&mut e.server).hint_text("Serveur"));ui.label("Description personnelle");ui.add(egui::TextEdit::multiline(&mut e.description).desired_rows(5));ui.label("Notes");ui.add(egui::TextEdit::multiline(&mut e.notes).desired_rows(5));},
                     Editor::Place(p)=>{ui.add(egui::TextEdit::singleline(&mut p.name).hint_text("Nom du lieu"));ui.label("Description RP");ui.add(egui::TextEdit::multiline(&mut p.description).desired_rows(5));ui.label("Menu et informations");ui.add(egui::TextEdit::multiline(&mut p.menu).desired_rows(6));},
-                    Editor::Scene(s)=>{ui.add(egui::TextEdit::singleline(&mut s.title).hint_text("Titre de la scène"));ui.checkbox(&mut s.private,"Privée · accès sur invitation");ui.label("Description");ui.text_edit_multiline(&mut s.description);egui::ComboBox::from_id_salt("scene-place").selected_text(self.places.iter().find(|p|Some(&p.id)==s.place_id.as_ref()).map(|p|p.name.as_str()).unwrap_or("Aucun lieu")).show_ui(ui,|ui|{ui.selectable_value(&mut s.place_id,None,"Aucun lieu");for p in &self.places{ui.selectable_value(&mut s.place_id,Some(p.id.clone()),&p.name);}});},
+                    Editor::Scene(s)=>{ui.add(egui::TextEdit::singleline(&mut s.title).hint_text("Titre de la scène"));ui.checkbox(&mut s.private,"Privée · accès sur invitation");ui.label("Description");ui.text_edit_multiline(&mut s.description);self.list_controls(ui,Listing::Places);egui::ComboBox::from_id_salt("scene-place").selected_text(self.places.iter().find(|p|Some(&p.id)==s.place_id.as_ref()).map(|p|p.name.as_str()).unwrap_or(if s.place_id.is_some(){"Lieu sélectionné sur une autre page"}else{"Aucun lieu"})).show_ui(ui,|ui|{ui.selectable_value(&mut s.place_id,None,"Aucun lieu");for p in &self.places{ui.selectable_value(&mut s.place_id,Some(p.id.clone()),&p.name);}});},
                     Editor::Invite(_,uid)=>{ui.label("Identifiant Discord du membre (il doit avoir déjà utilisé le bot)");ui.text_edit_singleline(uid);}
                 }
                 save=ui.add_enabled(!self.busy,egui::Button::new("Enregistrer")).clicked();
@@ -2128,7 +2266,7 @@ impl App {
             } else if self.client.demo.is_none(){
                 if !self.client.token.is_empty(){
                     ui.strong(format!("{} · {}",self.config.community,self.client.url));
-                    if ui.button("Déconnexion").clicked(){self.disconnect(ctx);}
+                    if ui.button("Déconnexion").clicked(){self.explicit_logout(ctx);}
                 }
                 ui.radio_value(&mut self.shared,true,"Nexus partagé");
                 ui.radio_value(&mut self.shared,false,"Serveur personnalisé");

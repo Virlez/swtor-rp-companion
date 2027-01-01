@@ -379,6 +379,21 @@ async fn directory_pages_and_local_limits() {
         .0,
         200
     );
+    // Logout must not share the exhausted write bucket.
+    assert_eq!(
+        call(&app, "POST", "/auth/logout", &tokens[0], Value::Null)
+            .await
+            .0,
+        204
+    );
+    assert_eq!(
+        call(&app, "GET", "/me", &tokens[0], Value::Null).await.0,
+        401
+    );
+    assert_eq!(
+        call(&app, "GET", "/me", &tokens[1], Value::Null).await.0,
+        200
+    );
     for _ in 0..60 {
         assert_eq!(
             call(
@@ -398,7 +413,7 @@ async fn directory_pages_and_local_limits() {
         call(&app, "POST", "/auth/redeem", "", json!({"code":code}))
             .await
             .0,
-        403
+        429
     );
 }
 
@@ -514,4 +529,142 @@ fn oauth_logout_and_expired_device_do_not_leave_a_reusable_credential() {
     assert!(store
         .renew_oauth(&last.device, &user.id, "encrypted")
         .is_err());
+}
+
+#[test]
+fn restored_backup_invalidates_all_credentials_only_for_the_expected_guild() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live.sqlite");
+    let backup = dir.path().join("snapshot.sqlite");
+    let store = Store::community(&live, "11", false).unwrap();
+    let user = Identity {
+        id: "7".into(),
+        name: "Pilote".into(),
+        moderator: false,
+    };
+    store.identity(&user).unwrap();
+    let session = store.redeem(&store.code("7").unwrap()).unwrap();
+    let oauth = store.issue_oauth(&user, "opaque").unwrap();
+    let pending = store.code("7").unwrap();
+    rusqlite::Connection::open(&live)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [backup.to_str().unwrap()])
+        .unwrap();
+    store.revoke_user("7").unwrap();
+    assert!(Store::invalidate_restored_auth(&backup, "22").is_err());
+    let restored = Store::community(&backup, "11", false).unwrap();
+    assert!(restored.authenticate(&session).is_ok());
+    assert!(restored.oauth_device(&oauth.device).is_ok());
+    for _ in 0..2 {
+        Store::invalidate_restored_auth(&backup, "11").unwrap();
+    }
+    assert!(restored.authenticate(&session).is_err());
+    assert!(restored.authenticate(&oauth.token).is_err());
+    assert!(restored.renew_oauth(&oauth.device, "7", "opaque").is_err());
+    assert!(restored.redeem(&pending).is_err());
+    assert_eq!(restored.user("7").unwrap().name, "Pilote");
+    assert!(restored.redeem(&restored.code("7").unwrap()).is_ok());
+}
+
+#[tokio::test]
+async fn catalogs_are_bounded_and_details_respect_community_and_invitation() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(open(dir.path(), None).unwrap());
+    let app = router(state.clone());
+    let store = &state.communities["11"].store;
+    for id in ["7", "8"] {
+        store
+            .identity(&Identity {
+                id: id.into(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let token = store.redeem(&store.code("8").unwrap()).unwrap();
+    for i in 0..26 {
+        handle(&state,&modal("11","11:place:",json!({"name":format!("Lieu {i:02}"),"description":"Texte privé","menu":"Carte détaillée"}))).unwrap();
+        store
+            .create_scene(
+                "7",
+                &Scene {
+                    title: format!("Scène {i:02}"),
+                    description: "Texte privé".into(),
+                    private: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    for path in ["/scenes", "/places"] {
+        let (status, first) = call(&app, "GET", path, &token, Value::Null).await;
+        assert_eq!(status, 200);
+        assert_eq!(first.as_array().unwrap().len(), PAGE_SIZE);
+        assert!(first[0].get("description").is_none());
+        assert!(first[0].get("owner").is_none());
+        assert!(first[0].get("can_edit").is_none());
+        assert!(!first.to_string().contains("Texte privé"));
+        let (_, last) = call(&app, "GET", &format!("{path}?page=1"), &token, Value::Null).await;
+        assert_eq!(last.as_array().unwrap().len(), 1);
+        assert!(!last.to_string().contains("Texte privé"));
+        let id = last[0]["id"].as_str().unwrap();
+        assert!(first.as_array().unwrap().iter().all(|v| v["id"] != id));
+        let detail = format!("{path}/{id}");
+        if path == "/scenes" {
+            assert_eq!(last[0]["locked"], true);
+            assert_eq!(call(&app, "GET", &detail, &token, Value::Null).await.0, 403);
+            store.invite("7", id, "8").unwrap();
+            assert!(!store.scenes_page("8", 1).unwrap()[0].locked);
+        } else {
+            assert_eq!(last[0]["name"], "Lieu 25");
+            assert!(!last.to_string().contains("Carte détaillée"));
+        }
+        let (status, value) = call(&app, "GET", &detail, &token, Value::Null).await;
+        assert_eq!(status, 200);
+        assert_eq!(value["description"], "Texte privé");
+        assert_eq!(
+            call(
+                &app,
+                "GET",
+                &format!("{path}?guild=22"),
+                &token,
+                Value::Null
+            )
+            .await
+            .0,
+            400
+        );
+    }
+    assert!(handle(&state, &command("11", "scenes", json!({"page":2})))
+        .unwrap()
+        .to_string()
+        .contains("Scène 25"));
+    assert!(handle(&state, &command("11", "lieux", json!({"page":2})))
+        .unwrap()
+        .to_string()
+        .contains("Lieu 25"));
+}
+
+#[tokio::test]
+async fn storage_failure_never_exposes_database_details() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(open(dir.path(), None).unwrap());
+    let s = &state.communities["11"].store;
+    s.identity(&Identity {
+        id: "7".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let token = s.redeem(&s.code("7").unwrap()).unwrap();
+    rusqlite::Connection::open(dir.path().join("guild-11.sqlite"))
+        .unwrap()
+        .execute("ALTER TABLE places RENAME TO offline_places", [])
+        .unwrap();
+    let (status, body) = call(&router(state), "GET", "/places", &token, Value::Null).await;
+    assert_eq!(status, 503);
+    let reference = body["error"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("Service indisponible. Référence ")
+        .unwrap();
+    assert!(uuid::Uuid::parse_str(reference).is_ok());
 }

@@ -15,5 +15,11 @@ Le serveur communautaire Nexus existant héberge aussi les rooms ; aucun état D
 - L'accès de l'invité ne dépend pas du Discord. **Ne partage le code qu'avec les personnes conviées** ; un détenteur du code peut rejoindre. Les sessions restent uniquement en mémoire côté client ; quitter l'application perd la session. Si le réseau est interrompu, n'applique pas automatiquement un nouveau jet : consulter l'historique avant de relancer. Identifiant de requête unique et déduplication serveur.
 - Les limites globales et l'expiration réduisent les abus et la croissance du stockage. Avant d'ouvrir l'instance partagée à grande échelle, ajouter protection par IP fiable au frontal, mesures de charge et possibilité de verrouiller/renouveler les invitations. Les jets MJ secrets/aveugles, les rooms pérennes et la source RANDOM.ORG serveur restent hors MVP.
 
+## Débit et reprise
+
+Le service réserve le statut 401 aux sessions absentes, invalides ou expirées. Sur un quota dépassé, il répond 429 avec `Retry-After: 60`. En cas de panne temporaire du stockage, il répond 503 avec une référence d’incident. Le client conserve la session, attend respectivement 60 ou 15 secondes avant la prochaine lecture et ne relance aucun jet automatiquement.
+
+Le plafond global de vérifications est calculé sur 40 opérations par minute et par place configurée (50 × 32 × 40). Les limites individuelles restent de 40 lectures et 20 jets par minute. Cette enveloppe tient compte des lectures périodiques et des jets. La capacité effective du volume doit être mesurée avant une ouverture à grande échelle.
+
 ## Protection des données
 Les favoris, détails privés et historique privé restent sur la machine. Ils sont liés à l'observateur exact (profil Discord+origine+guilde+personnage ou personnage local). Aucun favori ni carnet privé n'est envoyé lors d'un jet partagé : seules la formule, le mode et un identifiant de requête sont transmis. Les noms déclarés et les jets partagés sont visibles des participants de la room, uniquement pendant sa durée de vie. Un utilisateur peut choisir la formule en privé ou dans la room ; aucun résultat privé n’est publié automatiquement. Les deux modes d'accès au serveur restent séparés.

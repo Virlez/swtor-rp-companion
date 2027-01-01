@@ -303,11 +303,22 @@ impl RoomPanel {
                             if status == 401 {
                                 self.forget();
                             }
-                            self.status = if answer.action == Action::Roll && status == 0 {
-                                format!("{message} Vérifie l’historique avant de relancer.")
-                            } else {
-                                message
-                            };
+                            if matches!(status, 429 | 503) {
+                                let delay = if status == 429 { 60 } else { 15 };
+                                self.next_poll = Instant::now() + Duration::from_secs(delay);
+                                // Never replay a queued command when a poll failed.
+                                if self.queued.take().is_some() {
+                                    self.status = format!("{message} Action en attente annulée.");
+                                    ctx.request_repaint_after(Duration::from_secs(delay));
+                                    return;
+                                }
+                            }
+                            self.status =
+                                if answer.action == Action::Roll && matches!(status, 0 | 503) {
+                                    format!("{message} Vérifie l’historique avant de relancer.")
+                                } else {
+                                    message
+                                };
                         }
                     }
                     if let Some(request) = self.queued.take() {
@@ -581,6 +592,49 @@ impl RoomPanel {
 mod tests {
     use super::*;
     use crate::{api::router, community::AppState, rooms::RoomStore};
+
+    #[test]
+    fn temporary_failures_keep_room_access_and_never_repeat_a_roll() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RoomStore::new(dir.path().join("room.sqlite")).unwrap();
+        let ctx = egui::Context::default();
+        let (tx, requests) = mpsc::channel();
+        let (responses, rx) = mpsc::channel();
+        let mut panel = RoomPanel {
+            worker: Some(Worker { tx, rx }),
+            ..Default::default()
+        };
+        let access = store.create("Salle", "Pilote").unwrap();
+        let id = access.member_id.clone();
+        let snapshot = json!(&access.room);
+        panel.set_access(access, "https://nexus.example".into());
+        for status in [429, 503, 401] {
+            responses
+                .send(Answer {
+                    action: Action::Roll,
+                    origin: panel.connected_origin.clone(),
+                    result: Err((status, "Erreur".into())),
+                })
+                .unwrap();
+            panel.tick(&ctx);
+            assert!(requests.try_recv().is_err());
+            if status == 401 {
+                assert!(!panel.joined());
+            } else {
+                assert!(panel.next_poll > Instant::now() + POLL);
+                assert_eq!(panel.access.as_ref().unwrap().member_id, id);
+                responses
+                    .send(Answer {
+                        action: Action::Poll,
+                        origin: panel.connected_origin.clone(),
+                        result: Ok(snapshot.clone()),
+                    })
+                    .unwrap();
+                panel.tick(&ctx);
+                assert_eq!(panel.access.as_ref().unwrap().member_id, id);
+            }
+        }
+    }
 
     fn wait(panel: &mut RoomPanel, ctx: &egui::Context) {
         let until = Instant::now() + Duration::from_secs(8);

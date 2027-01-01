@@ -278,3 +278,62 @@ async fn expired_rooms_revoke_all_guests_and_purge_history() {
         assert_eq!(count, 0);
     }
 }
+
+#[tokio::test]
+async fn room_limits_and_storage_errors_are_not_invalid_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rooms.sqlite");
+    let store = nexus_rp::rooms::RoomStore::new(&path).unwrap();
+    let access = store.create("Fictive", "Host").unwrap();
+    let url = format!("/dice/rooms/{}", access.room.id);
+    let app = router(Arc::new(AppState {
+        communities: Default::default(),
+        discord_key: None,
+        demo: false,
+        rooms: Some(store),
+        oauth: None,
+    }));
+    for _ in 0..40 {
+        assert_eq!(
+            call(&app, "GET", &url, &access.token, Value::Null).await.0,
+            200
+        );
+    }
+    let limited = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&url)
+                .header("Authorization", format!("Bearer {}", access.token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(limited.status(), 429);
+    assert_eq!(limited.headers()["retry-after"], "60");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("ALTER TABLE room_members RENAME TO offline_members", [])
+        .unwrap();
+    let (status, body) = call(&app, "GET", &url, &access.token, Value::Null).await;
+    assert_eq!(status, 503);
+    assert!(!body.to_string().contains("room_members"));
+    db.execute("ALTER TABLE offline_members RENAME TO room_members", [])
+        .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("{url}/leave"),
+            &access.token,
+            Value::Null
+        )
+        .await
+        .0,
+        204
+    );
+    assert_eq!(
+        call(&app, "GET", &url, &access.token, Value::Null).await.0,
+        401
+    );
+}

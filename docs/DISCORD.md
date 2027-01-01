@@ -38,6 +38,8 @@ Pour éviter la saisie quotidienne de `/lier`, le [guide OAuth2](DISCORD_OAUTH.m
 | `/revoquer` | Annuler les codes et sessions d’un membre dans ce Discord |
 | `/moderer` | Masquer ou rétablir une fiche avec motif |
 
+Les commandes `/scenes` et `/lieux` acceptent l’option numérique `page` à partir de 1, avec 25 résultats par page. Réenregistrer les commandes de chaque guilde pour afficher cette option. Les noms longs sont abrégés dans les listes. Utiliser l’identifiant pour ouvrir le détail.
+
 Les réponses sont privées à l’utilisateur (éphémères). « Publication » signifie présence dans l’annuaire communautaire consultable via `/fiche`, pas publication automatique dans un salon. Les identifiants des scènes/lieux sont fournis par les listes ; les personnages peuvent être recherchés par nom exact, serveur et identifiant. Le prototype n’offre pas encore d’autocomplétion. Les listes et textes longs peuvent être abrégés avec une indication explicite ; consulter l’application pour le contenu complet.
 
 Le membre invité ou désigné responsable doit avoir déjà utilisé une commande du bot. Les administrateurs Discord et les rôles de `DISCORD_MOD_ROLE_IDS` sont reconnus comme modérateurs.

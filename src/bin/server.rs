@@ -19,6 +19,19 @@ fn address(bind: Option<String>, port: Option<String>) -> Result<SocketAddr> {
 }
 #[tokio::main]
 async fn main() -> Result<()> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.iter().any(|a| a == "--invalidate-restored-auth") {
+        ensure!(
+            args.len() == 3 && args[0] == "--invalidate-restored-auth",
+            "Usage : nexus-server --invalidate-restored-auth BASE.sqlite GUILDE"
+        );
+        Store::invalidate_restored_auth(
+            std::path::Path::new(&args[1]),
+            args[2].to_str().unwrap_or_default(),
+        )?;
+        println!("Codes, sessions et reprises OAuth invalidés. Serveur arrêté.");
+        return Ok(());
+    }
     let var = |name| env::var(name).ok();
     let demo = env::args().any(|a| a == "--demo");
     let addr = address(var("NEXUS_BIND"), var("PORT"))?;

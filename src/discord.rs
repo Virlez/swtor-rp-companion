@@ -45,7 +45,12 @@ pub async fn endpoint(State(s): State<Arc<AppState>>, h: HeaderMap, body: Bytes)
     if v["type"] == 1 {
         return Json(json!({"type":1})).into_response();
     }
-    let result = handle(&s, &v).unwrap_or_else(|e| reply(&format!("Action impossible : {e}")));
+    let result = handle(&s, &v).unwrap_or_else(|e| {
+        reply(&format!(
+            "Action impossible : {}",
+            crate::api::public_error(&e).1
+        ))
+    });
     Json(result).into_response()
 }
 
@@ -94,23 +99,41 @@ fn char_find(s: &Interaction, uid: &str, input: &str, server: &str) -> Result<Ch
     s.store.character(uid, Some(input), input, server)
 }
 fn place_find(s: &Interaction, uid: &str, input: &str) -> Result<Place> {
-    s.store
-        .places(uid)?
-        .into_iter()
-        .find(|p| p.id == input || key(&p.name) == key(input))
-        .context("Lieu introuvable ; utilise son nom exact ou son identifiant")
+    s.store.find_place(uid, input)
+}
+
+fn list_page(v: &Value) -> Result<u32> {
+    let page = opt(v, "page").as_u64().unwrap_or(1);
+    ensure!((1..=100001).contains(&page), UserMessage("Page invalide"));
+    Ok((page - 1) as u32)
+}
+
+fn listing(page: u32, rows: Vec<String>) -> Value {
+    let next = if rows.len() == PAGE_SIZE {
+        " · Page suivante avec l’option page"
+    } else {
+        ""
+    };
+    reply(&format!("Page {}{}\n{}", page + 1, next, rows.join("\n")))
 }
 
 pub fn handle(s: &AppState, v: &Value) -> Result<Value> {
-    let guild_id = v["guild_id"].as_str().context("Serveur requis")?;
-    let community = s.communities.get(guild_id).context("Serveur non inscrit")?;
+    let guild_id = v["guild_id"]
+        .as_str()
+        .context(UserMessage("Serveur requis"))?;
+    let community = s
+        .communities
+        .get(guild_id)
+        .context(UserMessage("Serveur non inscrit"))?;
     ensure!(
         !s.demo && (v["type"] == 2 || v["type"] == 5),
-        "Interaction invalide"
+        UserMessage("Interaction invalide")
     );
     let member = &v["member"];
     let user = &member["user"];
-    let uid = user["id"].as_str().context("Identité Discord absente")?;
+    let uid = user["id"]
+        .as_str()
+        .context(UserMessage("Identité Discord absente"))?;
     let roles = member["roles"].as_array();
     let admin = member["permissions"]
         .as_str()
@@ -144,7 +167,7 @@ pub fn handle(s: &AppState, v: &Value) -> Result<Value> {
             .as_str()
             .unwrap_or_default()
             .strip_prefix(&format!("{guild_id}:"))
-            .context("Formulaire hors communauté")?;
+            .context(UserMessage("Formulaire hors communauté"))?;
         if custom.starts_with("character:") {
             let cid = custom.trim_start_matches("character:");
             let c = Character {
@@ -172,22 +195,25 @@ pub fn handle(s: &AppState, v: &Value) -> Result<Value> {
                 .save_place(uid, &p, if pid.is_empty() { None } else { Some(pid) })?;
             return Ok(reply("Lieu enregistré."));
         }
-        bail!("Formulaire inconnu")
+        bail!(UserMessage("Formulaire inconnu"))
     }
     match v["data"]["name"].as_str().unwrap_or_default(){
         "lier"=>Ok(reply(&format!("Code privé à coller dans Paramètres → Lier Discord :\n`{}`\nUsage unique, valable 5 minutes. Session de 24 h. Ne le partage pas.",s.store.code(uid)?))),
         "fiche_creer"=>Ok(modal("Créer ma fiche",&format!("{guild_id}:character:"),&[("name","Nom exact en jeu","",false),("server","Serveur","The Leviathan",false),("rp","RP : informations observables","",true),("hrp","Hors RP : contexte et limites","",true)])),
         "fiche_modifier"=>{
             let c=char_find(s,uid,&text(v,"personnage"),&text(v,"serveur"))?;
-            ensure!(c.owner==uid,"Tu peux modifier uniquement tes propres fiches");
-            ensure!(c.rp.chars().count()<=3500&&c.hrp.chars().count()<=3500,"Fiche longue : utilise l’application pour conserver son contenu");
+            ensure!(c.owner==uid,UserMessage("Tu peux modifier uniquement tes propres fiches"));
+            ensure!(c.rp.chars().count()<=3500&&c.hrp.chars().count()<=3500,UserMessage("Fiche longue : utilise l’application pour conserver son contenu"));
             Ok(modal("Modifier ma fiche",&format!("{guild_id}:character:{}",c.id),&[("name","Nom exact en jeu",&c.name,false),("server","Serveur",&c.server,false),("rp","RP : informations observables",&c.rp,true),("hrp","Hors RP : contexte et limites",&c.hrp,true)]))
         },
         "fiche"=>{
             let c=char_find(s,uid,&text(v,"personnage"),&text(v,"serveur"))?;
             Ok(json!({"type":4,"data":{"flags":64,"allowed_mentions":{"parse":[]},"embeds":[{"title":format!("{} · {}",c.name,c.server),"description":format!("Identifiant : `{}`",c.id),"color":15581048,"fields":[{"name":"RP observable","value":trim(if c.rp.is_empty(){"Non renseigné"}else{&c.rp},950)},{"name":"Hors RP","value":trim(if c.hrp.is_empty(){"Non renseigné"}else{&c.hrp},950)}]}]}}))
         },
-        "scenes"=>Ok(reply(&s.store.scenes(uid)?.iter().map(|c|format!("{} {} · `{}`",if c.private{"🔒"}else{"○"},c.title,c.id)).collect::<Vec<_>>().join("\n"))),
+        "scenes"=>{
+            let page=list_page(v)?;
+            Ok(listing(page,s.store.scenes_page(uid,page)?.iter().map(|c|format!("{} {:.24} · `{}`",if c.private{"🔒"}else{"○"},c.title,c.id)).collect()))
+        },
         "scene_creer"=>{
             let place=text(v,"lieu");
             let pid=if place.is_empty(){None}else{Some(place_find(s,uid,&place)?.id)};
@@ -208,21 +234,24 @@ pub fn handle(s: &AppState, v: &Value) -> Result<Value> {
             let c=char_find(s,uid,&text(v,"personnage"),&text(v,"serveur"))?;s.store.leave(uid,&c.id)?;Ok(reply("Présence retirée."))
         },
         "scene_inviter"=>{s.store.invite(uid,&text(v,"scene"),&text(v,"membre"))?;Ok(reply("Accès accordé. Le membre peut rejoindre la scène."))},
-        "lieux"=>Ok(reply(&s.store.places(uid)?.iter().map(|p|format!("{} · `{}`",p.name,p.id)).collect::<Vec<_>>().join("\n"))),
+        "lieux"=>{
+            let page=list_page(v)?;
+            Ok(listing(page,s.store.places_page(uid,page)?.iter().map(|p|format!("{:.24} · `{}`",p.name,p.id)).collect()))
+        },
         "lieu"=>{
             let p=place_find(s,uid,&text(v,"lieu"))?;
             Ok(json!({"type":4,"data":{"flags":64,"allowed_mentions":{"parse":[]},"embeds":[{"title":p.name,"description":trim(&p.description,1800),"fields":[{"name":"Menu / informations","value":trim(if p.menu.is_empty(){"Non renseigné"}else{&p.menu},950)}]}]}}))
         },
-        "lieu_creer"=>{ensure!(moderator,"Réservé à la modération");Ok(modal("Créer un lieu",&format!("{guild_id}:place:"),&[("name","Nom du lieu","",false),("description","Description RP","",true),("menu","Menu et informations","",true)]))},
+        "lieu_creer"=>{ensure!(moderator,UserMessage("Réservé à la modération"));Ok(modal("Créer un lieu",&format!("{guild_id}:place:"),&[("name","Nom du lieu","",false),("description","Description RP","",true),("menu","Menu et informations","",true)]))},
         "lieu_modifier"=>{
-            let p=place_find(s,uid,&text(v,"lieu"))?;ensure!(p.can_edit,"Réservé au responsable du lieu");
-            ensure!(p.description.chars().count()<=3500&&p.menu.chars().count()<=3500,"Fiche longue : utilise l’application");
+            let p=place_find(s,uid,&text(v,"lieu"))?;ensure!(p.can_edit,UserMessage("Réservé au responsable du lieu"));
+            ensure!(p.description.chars().count()<=3500&&p.menu.chars().count()<=3500,UserMessage("Fiche longue : utilise l’application"));
             Ok(modal("Modifier un lieu",&format!("{guild_id}:place:{}",p.id),&[("name","Nom du lieu",&p.name,false),("description","Description RP",&p.description,true),("menu","Menu et informations",&p.menu,true)]))
         },
         "lieu_responsable"=>{let p=place_find(s,uid,&text(v,"lieu"))?;s.store.manager(uid,&p.id,&text(v,"membre"))?;Ok(reply("Responsable ajouté."))},
-        "revoquer"=>{ensure!(moderator,"Réservé à la modération");s.store.revoke_user(&text(v,"membre"))?;Ok(reply("Codes et sessions révoqués ici."))},
+        "revoquer"=>{ensure!(moderator,UserMessage("Réservé à la modération"));s.store.revoke_user(&text(v,"membre"))?;Ok(reply("Codes et sessions révoqués ici."))},
         "moderer"=>{s.store.moderate(uid,&text(v,"personnage"),opt(v,"masquer").as_bool().unwrap_or(true),&text(v,"motif"))?;Ok(reply("Modération enregistrée. Utilise l’identifiant pour rétablir une fiche masquée."))},
-        _=>bail!("Commande inconnue")
+        _=>bail!(UserMessage("Commande inconnue"))
     }
 }
 
@@ -264,7 +293,11 @@ pub fn commands() -> Value {
                 optional_server()
             ]
         ),
-        c("scenes", "Lister les scènes RP", vec![]),
+        c(
+            "scenes",
+            "Lister les scènes RP",
+            vec![option("page", "Numéro de page à partir de 1", 4, false)]
+        ),
         c(
             "scene",
             "Voir une scène et ses participants",
@@ -304,7 +337,11 @@ pub fn commands() -> Value {
                 option("membre", "Membre à inviter", 6, true)
             ]
         ),
-        c("lieux", "Lister les lieux RP", vec![]),
+        c(
+            "lieux",
+            "Lister les lieux RP",
+            vec![option("page", "Numéro de page à partir de 1", 4, false)]
+        ),
         c(
             "lieu",
             "Consulter un lieu et son menu",

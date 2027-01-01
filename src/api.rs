@@ -11,7 +11,30 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 pub use crate::community::AppState;
-pub struct ApiError(anyhow::Error);
+pub(crate) struct ApiError(pub(crate) anyhow::Error);
+
+pub(crate) fn public_error(error: &anyhow::Error) -> (StatusCode, String) {
+    if let Some(msg) = error.downcast_ref::<UserMessage>() {
+        return (StatusCode::FORBIDDEN, msg.to_string());
+    }
+    if let Some(limit) = error.downcast_ref::<crate::community::RateLimited>() {
+        return (StatusCode::TOO_MANY_REQUESTS, limit.to_string());
+    }
+    if let Some(invalid) = error.downcast_ref::<crate::rooms::InvalidSession>() {
+        return (StatusCode::UNAUTHORIZED, invalid.to_string());
+    }
+    let reference = uuid::Uuid::new_v4();
+    let category = if error.is::<rusqlite::Error>() {
+        "sqlite"
+    } else {
+        "internal"
+    };
+    eprintln!("nexus error {reference} {category}");
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        format!("Service indisponible. Référence {reference}"),
+    )
+}
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
         Self(e)
@@ -19,11 +42,15 @@ impl From<anyhow::Error> for ApiError {
 }
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error":self.0.to_string()})),
-        )
-            .into_response()
+        let (code, message) = public_error(&self.0);
+        let mut response = (code, Json(json!({"error":message}))).into_response();
+        if code == StatusCode::TOO_MANY_REQUESTS {
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("60"),
+            );
+        }
+        response
     }
 }
 type Result<T> = std::result::Result<T, ApiError>;
@@ -48,10 +75,12 @@ impl FromRequestParts<Arc<AppState>> for Session {
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or(StatusCode::UNAUTHORIZED)?;
         let c = state.resolve(token).map_err(|_| StatusCode::UNAUTHORIZED)?;
-        // Les seuls paramètres de recherche sont ceux des deux routes de l'annuaire.
         if parts.uri.query().is_some()
             && !(parts.method == axum::http::Method::GET
-                && matches!(parts.uri.path(), "/characters" | "/characters/exact"))
+                && matches!(
+                    parts.uri.path(),
+                    "/characters" | "/characters/exact" | "/places" | "/scenes"
+                ))
         {
             return Err(StatusCode::BAD_REQUEST);
         }
@@ -62,11 +91,17 @@ impl FromRequestParts<Arc<AppState>> for Session {
         {
             return Err(StatusCode::FORBIDDEN);
         }
-        let uid = c
-            .store
-            .authenticate(token)
-            .map_err(|_| StatusCode::UNAUTHORIZED)?;
-        if parts.method != axum::http::Method::GET {
+        let uid = c.store.authenticate(token).map_err(|e| {
+            if e.is::<UserMessage>() {
+                StatusCode::UNAUTHORIZED
+            } else {
+                public_error(&e).0
+            }
+        })?;
+        if parts.method == axum::http::Method::GET {
+            c.limit(format!("read:{uid}"), 180)
+                .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        } else if parts.uri.path() != "/auth/logout" {
             c.limit(format!("write:{uid}"), 60)
                 .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
         }
@@ -91,7 +126,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/characters/exact", get(exact))
         .route("/characters/{id}", get(detail).put(update_character))
         .route("/places", get(places))
-        .route("/places/{id}", axum::routing::put(update_place))
+        .route("/places/{id}", get(place).put(update_place))
         .route("/scenes", get(scenes).post(create_scene))
         .route("/scenes/{id}", get(scene))
         .route("/scenes/{id}/invite", post(invite))
@@ -162,7 +197,7 @@ struct Exact {
 }
 async fn exact(s: Session, Query(q): Query<Exact>) -> Result<Json<Character>> {
     if q.server.trim().is_empty() {
-        return Err(anyhow::anyhow!("Serveur requis").into());
+        return Err(anyhow::anyhow!(UserMessage("Serveur requis")).into());
     }
     Ok(Json(s.store.character(&s.uid, None, &q.name, &q.server)?))
 }
@@ -181,8 +216,24 @@ async fn update_character(
         json!({"id":s.store.save_character(&s.uid,&c,Some(&id))?}),
     ))
 }
-async fn places(s: Session) -> Result<Json<Vec<Place>>> {
-    Ok(Json(s.store.places(&s.uid)?))
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct Page {
+    page: u32,
+}
+
+async fn place(s: Session, Path(id): Path<String>) -> Result<Json<Place>> {
+    Ok(Json(s.store.place(&s.uid, &id)?))
+}
+async fn places(s: Session, Query(p): Query<Page>) -> Result<Json<Vec<Value>>> {
+    // Older clients must not open the editor with empty descriptions from a summary.
+    Ok(Json(
+        s.store
+            .places_page(&s.uid, p.page)?
+            .into_iter()
+            .map(|p| json!({"id":p.id,"name":p.name}))
+            .collect(),
+    ))
 }
 async fn update_place(
     s: Session,
@@ -196,8 +247,14 @@ async fn update_place(
 struct Guest {
     user_id: String,
 }
-async fn scenes(s: Session) -> Result<Json<Vec<Scene>>> {
-    Ok(Json(s.store.scenes(&s.uid)?))
+async fn scenes(s: Session, Query(p): Query<Page>) -> Result<Json<Vec<Value>>> {
+    Ok(Json(
+        s.store
+            .scenes_page(&s.uid, p.page)?
+            .into_iter()
+            .map(|s| json!({"id":s.id,"title":s.title,"private":s.private,"locked":s.locked}))
+            .collect(),
+    ))
 }
 async fn scene(s: Session, Path(id): Path<String>) -> Result<Json<Scene>> {
     Ok(Json(s.store.scene(&s.uid, &id)?))

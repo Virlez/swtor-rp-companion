@@ -1,4 +1,4 @@
-use crate::store::Store;
+use crate::{model::UserMessage, store::Store};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use std::{
@@ -66,6 +66,15 @@ pub fn config(
     Ok(guilds)
 }
 
+#[derive(Debug)]
+pub(crate) struct RateLimited;
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Trop de requêtes, réessaie dans une minute.")
+    }
+}
+impl std::error::Error for RateLimited {}
+
 pub struct Community {
     pub guild: Guild,
     pub store: Store,
@@ -84,15 +93,15 @@ impl Community {
             .limits
             .lock()
             .map_err(|_| anyhow::anyhow!("Service indisponible"))?;
-        if limits.len() >= 4096 {
+        if limits.len() >= 4096 && !limits.contains_key(&key) {
             limits.retain(|_, (time, _)| time.elapsed().as_secs() < 60);
-            ensure!(limits.len() < 4096, "Trop de requêtes");
+            ensure!(limits.len() < 4096, RateLimited);
         }
         let entry = limits.entry(key).or_insert((Instant::now(), 0));
         if entry.0.elapsed().as_secs() >= 60 {
             *entry = (Instant::now(), 0);
         }
-        ensure!(entry.1 < max, "Trop de requêtes, réessaie dans une minute");
+        ensure!(entry.1 < max, RateLimited);
         entry.1 += 1;
         Ok(())
     }
@@ -142,8 +151,12 @@ impl AppState {
         })
     }
     pub fn resolve(&self, secret: &str) -> Result<&Community> {
-        ensure!(secret.len() <= 80, "Secret invalide");
-        let (id, _) = secret.split_once('.').context("Connexion requise")?;
-        self.communities.get(id).context("Communauté inconnue")
+        ensure!(secret.len() <= 80, UserMessage("Secret invalide"));
+        let (id, _) = secret
+            .split_once('.')
+            .context(UserMessage("Connexion requise"))?;
+        self.communities
+            .get(id)
+            .context(UserMessage("Communauté inconnue"))
     }
 }

@@ -57,7 +57,11 @@ pub fn room_limits() -> RollLimits {
 #[cfg(feature = "server")]
 mod server {
     use super::*;
-    use crate::{model::key, store::now};
+    use crate::{
+        community::RateLimited,
+        model::{key, UserMessage},
+        store::now,
+    };
     use anyhow::{ensure, Context, Result};
     use rand::{distributions::Alphanumeric, Rng};
     use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -68,6 +72,15 @@ mod server {
         sync::{Arc, Mutex},
         time::{Duration, Instant},
     };
+
+    #[derive(Debug)]
+    pub(crate) struct InvalidSession;
+    impl std::fmt::Display for InvalidSession {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Session de room invalide ou expirée.")
+        }
+    }
+    impl std::error::Error for InvalidSession {}
 
     const TTL: i64 = 8 * 3600;
     const MAX_ROOMS: i64 = 50;
@@ -106,11 +119,11 @@ mod server {
             .collect()
     }
     fn clean_code(raw: &str) -> Result<String> {
-        ensure!(raw.len() <= 16, "Code de room invalide.");
+        ensure!(raw.len() <= 16, UserMessage("Code de room invalide."));
         let normalized = raw.trim().replace('-', "").to_ascii_uppercase();
         ensure!(
             normalized.len() == 10 && normalized.bytes().all(|b| CODE_ALPHABET.contains(&b)),
-            "Code de room invalide."
+            UserMessage("Code de room invalide.")
         );
         Ok(normalized)
     }
@@ -120,7 +133,7 @@ mod server {
             !value.is_empty()
                 && value.chars().count() <= max
                 && !value.chars().any(char::is_control),
-            "Nom invalide."
+            UserMessage("Nom invalide.")
         );
         Ok(value)
     }
@@ -176,13 +189,13 @@ mod server {
             }
             ensure!(
                 rates.len() < 4096 || rates.contains_key(&bucket),
-                "Trop de requêtes."
+                RateLimited
             );
             let entry = rates.entry(bucket).or_insert((Instant::now(), 0));
             if entry.0.elapsed() >= Duration::from_secs(60) {
                 *entry = (Instant::now(), 0);
             }
-            ensure!(entry.1 < max, "Trop de requêtes, réessaie dans une minute.");
+            ensure!(entry.1 < max, RateLimited);
             entry.1 += 1;
             Ok(())
         }
@@ -197,13 +210,16 @@ mod server {
                 [rid],
                 |r| r.get(0),
             )?;
-            ensure!(count < MAX_MEMBERS, "Room complète.");
+            ensure!(count < MAX_MEMBERS, UserMessage("Room complète."));
             let exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM room_members WHERE rid=?1 AND nick_key=?2)",
                 params![rid, key(nickname)],
                 |r| r.get(0),
             )?;
-            ensure!(!exists, "Ce nom est déjà utilisé dans cette room.");
+            ensure!(
+                !exists,
+                UserMessage("Ce nom est déjà utilisé dans cette room.")
+            );
             let member = Member {
                 id: identifier(),
                 nickname: nickname.into(),
@@ -231,7 +247,10 @@ mod server {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute("DELETE FROM rooms WHERE expires<=?1", [now()])?;
             let count: i64 = tx.query_row("SELECT count(*) FROM rooms", [], |r| r.get(0))?;
-            ensure!(count < MAX_ROOMS, "Service complet ; réessaie plus tard.");
+            ensure!(
+                count < MAX_ROOMS,
+                UserMessage("Service complet ; réessaie plus tard.")
+            );
             let rid = identifier();
             let join_code = loop {
                 let candidate = code();
@@ -271,7 +290,7 @@ mod server {
                     |r| r.get(0),
                 )
                 .optional()?
-                .context("Code invalide ou room expirée.")?;
+                .context(UserMessage("Code invalide ou room expirée."))?;
             let (member, secret) = Self::add_member(&tx, &rid, nickname, false)?;
             tx.commit()?;
             Ok(RoomAccess {
@@ -282,17 +301,18 @@ mod server {
             })
         }
         pub(crate) fn authenticate(&self, rid: &str, secret: &str) -> Result<Member> {
-            self.limit("public:auth".into(), 6000)?;
+            ensure!(
+                rid.len() <= 36 && secret.starts_with("room.") && secret.len() == 53,
+                InvalidSession
+            );
+            // Budget for all configured seats: 15 polls + 20 rolls/min, with headroom.
+            self.limit("public:auth".into(), (MAX_ROOMS * MAX_MEMBERS * 40) as u32)?;
             Self::auth_db(&self.db()?, rid, secret)
         }
         fn auth_db(db: &Connection, rid: &str, secret: &str) -> Result<Member> {
-            ensure!(
-                rid.len() <= 36 && secret.starts_with("room.") && secret.len() == 53,
-                "Session de room invalide."
-            );
             db.query_row("SELECT m.id,m.nickname,m.host FROM room_members m JOIN rooms r ON r.id=m.rid WHERE r.id=?1 AND m.token_hash=?2 AND r.expires>?3",
                 params![rid,digest(secret),now()],|r|Ok(Member{id:r.get(0)?,nickname:r.get(1)?,host:r.get(2)?}))
-                .optional()?.context("Session de room invalide ou expirée.")
+                .optional()?.context(InvalidSession)
         }
         pub(crate) fn limit_snapshot(&self, member: &Member) -> Result<()> {
             self.limit(format!("read:{}", member.id), 40)
@@ -356,7 +376,7 @@ mod server {
             ensure!(
                 uuid::Uuid::parse_str(&request.request_id).is_ok()
                     && request.request_id.len() == 36,
-                "Identifiant de jet invalide."
+                UserMessage("Identifiant de jet invalide.")
             );
             self.limit(format!("roll:{}", member.id), 20)?;
             let existing:bool=self.db()?.query_row("SELECT EXISTS(SELECT 1 FROM room_rolls WHERE rid=?1 AND member_id=?2 AND request_id=?3)",
@@ -366,12 +386,13 @@ mod server {
             }
             let batch =
                 rollz_core::execute_crypto(request.formula.trim(), request.mode, &room_limits())
-                    .await?;
+                    .await
+                    .map_err(|_| UserMessage("Formule de jet invalide ou indisponible."))?;
             let encoded = serde_json::to_string(&batch)?;
             let mut db = self.db()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let current = Self::auth_db(&tx, rid, secret)?;
-            ensure!(member.id == current.id, "Session modifiée.");
+            ensure!(member.id == current.id, InvalidSession);
             let (count, bytes): (i64, i64) = tx.query_row(
                 "SELECT count(*),coalesce(sum(length(batch)),0) FROM room_rolls WHERE rid=?1",
                 [rid],
@@ -379,7 +400,7 @@ mod server {
             )?;
             ensure!(
                 count < MAX_ROLLS && bytes + encoded.len() as i64 <= MAX_ROOM_BYTES,
-                "Historique de room plein ; crée une nouvelle room."
+                UserMessage("Historique de room plein ; crée une nouvelle room.")
             );
             tx.execute("INSERT OR IGNORE INTO room_rolls(rid,member_id,nickname,request_id,at,batch) VALUES(?1,?2,?3,?4,?5,?6)",
                 params![rid,current.id,current.nickname,request.request_id,now(),encoded])?;
@@ -394,12 +415,17 @@ mod server {
             Ok(())
         }
         pub(crate) fn close(&self, rid: &str, member: &Member) -> Result<()> {
-            ensure!(member.host, "Seul le créateur peut fermer la room.");
+            ensure!(
+                member.host,
+                UserMessage("Seul le créateur peut fermer la room.")
+            );
             self.db()?.execute("DELETE FROM rooms WHERE id=?1 AND EXISTS(SELECT 1 FROM room_members WHERE rid=?1 AND id=?2 AND host=1)",params![rid,member.id])?;
             Ok(())
         }
     }
 }
 
+#[cfg(feature = "server")]
+pub(crate) use server::InvalidSession;
 #[cfg(feature = "server")]
 pub use server::RoomStore;

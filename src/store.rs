@@ -69,6 +69,8 @@ impl Store {
           CREATE TABLE IF NOT EXISTS places(id TEXT PRIMARY KEY,name TEXT NOT NULL,description TEXT NOT NULL,menu TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS managers(pid TEXT NOT NULL,uid TEXT NOT NULL,PRIMARY KEY(pid,uid));
           CREATE TABLE IF NOT EXISTS scenes(id TEXT PRIMARY KEY,owner TEXT NOT NULL,title TEXT NOT NULL,private INTEGER NOT NULL,pid TEXT,description TEXT NOT NULL);
+          CREATE INDEX IF NOT EXISTS scenes_page ON scenes(title,id);
+          CREATE INDEX IF NOT EXISTS places_page ON places(name,id);
           CREATE TABLE IF NOT EXISTS invitations(sid TEXT NOT NULL,uid TEXT NOT NULL,PRIMARY KEY(sid,uid));
           CREATE TABLE IF NOT EXISTS presence(cid TEXT PRIMARY KEY,sid TEXT NOT NULL,expires INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS moderation(id TEXT PRIMARY KEY,actor TEXT NOT NULL,cid TEXT NOT NULL,reason TEXT NOT NULL,at INTEGER NOT NULL);
@@ -146,6 +148,28 @@ impl Store {
             format!("{}.{}", self.guild, secret())
         }
     }
+    /// Run offline on an explicitly identified community backup, never at normal startup.
+    #[cfg(feature = "server")]
+    pub fn invalidate_restored_auth(path: &Path, guild: &str) -> Result<()> {
+        ensure!(
+            crate::community::snowflake(guild),
+            "Identifiant de guilde invalide"
+        );
+        let mut db =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let matches: bool = tx.query_row(
+            "SELECT count(*)=1 AND min(guild)=?1 FROM community",
+            [guild],
+            |r| r.get(0),
+        )?;
+        ensure!(matches, "La sauvegarde ne correspond pas à cette guilde");
+        tx.execute_batch("DELETE FROM codes; DELETE FROM tokens; DELETE FROM oauth_devices;")?;
+        let empty:bool=tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM codes) AND NOT EXISTS(SELECT 1 FROM tokens) AND NOT EXISTS(SELECT 1 FROM oauth_devices)", [], |r| r.get(0))?;
+        ensure!(empty, "Purge de restauration incomplète");
+        tx.commit()?;
+        Ok(())
+    }
     pub fn purge(&self) -> Result<()> {
         let db = self.db()?;
         db.execute("DELETE FROM codes WHERE expires<=?", [now()])?;
@@ -179,7 +203,7 @@ impl Store {
                 },
             )
             .optional()?
-            .context("Compte non autorisé")
+            .context(UserMessage("Compte non autorisé"))
     }
     pub fn code(&self, uid: &str) -> Result<String> {
         self.user(uid)?;
@@ -208,7 +232,7 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?
-            .context("Code invalide ou expiré ; relance /lier")?;
+            .context(UserMessage("Code invalide ou expiré ; relance /lier"))?;
         tx.execute("DELETE FROM codes WHERE hash=?1", [hash(code)])?;
         let token = self.issue();
         tx.execute(
@@ -226,7 +250,7 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?
-            .context("Session expirée ou invalide ; relance /lier")
+            .context(UserMessage("Session expirée ou invalide ; relance /lier"))
     }
     pub fn logout(&self, token: &str) -> Result<()> {
         let mut db = self.db()?;
@@ -257,7 +281,7 @@ impl Store {
         )?;
         ensure!(
             count < 20,
-            "Trop d'appareils connectés ; déconnecte un ancien appareil"
+            UserMessage("Trop d'appareils connectés ; déconnecte un ancien appareil")
         );
         let device = self.issue();
         let token = self.issue();
@@ -286,11 +310,11 @@ impl Store {
     }
     #[cfg(feature = "server")]
     pub fn oauth_device(&self, device: &str) -> Result<OAuthDevice> {
-        self.db()?.query_row("SELECT uid,encrypted FROM oauth_devices WHERE hash=?1 AND expires>?2 AND absolute>?2",params![hash(device),now()], |r| Ok(OAuthDevice {uid:r.get(0)?, encrypted:r.get(1)?})).optional()?.context("Connexion Discord expirée ou révoquée")
+        self.db()?.query_row("SELECT uid,encrypted FROM oauth_devices WHERE hash=?1 AND expires>?2 AND absolute>?2",params![hash(device),now()], |r| Ok(OAuthDevice {uid:r.get(0)?, encrypted:r.get(1)?})).optional()?.context(UserMessage("Connexion Discord expirée ou révoquée"))
     }
     #[cfg(feature = "server")]
     pub fn update_oauth_provider(&self, device: &str, uid: &str, encrypted: &str) -> Result<()> {
-        ensure!(self.db()?.execute("UPDATE oauth_devices SET encrypted=?1 WHERE hash=?2 AND uid=?3 AND expires>?4 AND absolute>?4", params![encrypted,hash(device),uid,now()])?==1, "Connexion Discord expirée ou révoquée");
+        ensure!(self.db()?.execute("UPDATE oauth_devices SET encrypted=?1 WHERE hash=?2 AND uid=?3 AND expires>?4 AND absolute>?4", params![encrypted,hash(device),uid,now()])?==1, UserMessage("Connexion Discord expirée ou révoquée"));
         Ok(())
     }
     #[cfg(feature = "server")]
@@ -298,7 +322,7 @@ impl Store {
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let at = now();
-        let (old, absolute): (String,i64) = tx.query_row("SELECT session,absolute FROM oauth_devices WHERE hash=?1 AND uid=?2 AND expires>?3 AND absolute>?3",params![hash(device),uid,at],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.context("Connexion Discord expirée ou révoquée")?;
+        let (old, absolute): (String,i64) = tx.query_row("SELECT session,absolute FROM oauth_devices WHERE hash=?1 AND uid=?2 AND expires>?3 AND absolute>?3",params![hash(device),uid,at],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.context(UserMessage("Connexion Discord expirée ou révoquée"))?;
         let token = self.issue();
         let expires = (at + 900).min(absolute);
         tx.execute("DELETE FROM tokens WHERE hash=?", [&old])?;
@@ -363,7 +387,7 @@ impl Store {
     ) -> Result<Vec<Character>> {
         ensure!(
             query.len() <= 320 && page <= 100000,
-            "Recherche trop longue"
+            UserMessage("Recherche trop longue")
         );
         self.user(uid)?;
         let db = self.db()?;
@@ -390,7 +414,7 @@ impl Store {
         self.user(uid)?;
         ensure!(
             name.len() <= 320 && server.len() <= 320,
-            "Recherche trop longue"
+            UserMessage("Recherche trop longue")
         );
         let db = self.db()?;
         let mut q=db.prepare("SELECT id,owner,name,server,rp,hrp,hidden FROM characters WHERE
@@ -399,8 +423,11 @@ impl Store {
             params![uid, cid, key(name), key(server)],
             Self::character_row,
         )?;
-        let c = rows.next().context("Fiche introuvable")??;
-        ensure!(rows.next().is_none(), "Nom ambigu, indique le serveur");
+        let c = rows.next().context(UserMessage("Fiche introuvable"))??;
+        ensure!(
+            rows.next().is_none(),
+            UserMessage("Nom ambigu, indique le serveur")
+        );
         Ok(c)
     }
     pub fn save_character(&self, uid: &str, c: &Character, cid: Option<&str>) -> Result<String> {
@@ -410,11 +437,11 @@ impl Store {
                 && c.name.chars().count() <= 80
                 && !c.server.trim().is_empty()
                 && c.server.chars().count() <= 80,
-            "Nom et serveur requis, 80 caractères maximum"
+            UserMessage("Nom et serveur requis, 80 caractères maximum")
         );
         ensure!(
             c.rp.len() <= 12000 && c.hrp.len() <= 12000,
-            "Fiche trop longue"
+            UserMessage("Fiche trop longue")
         );
         let db = self.db()?;
         if let Some(cid) = cid {
@@ -425,14 +452,14 @@ impl Store {
                     Self::character_row,
                 )
                 .optional()?
-                .context("Fiche introuvable")?;
+                .context(UserMessage("Fiche introuvable"))?;
             ensure!(
                 old.owner == uid,
-                "Seul le propriétaire peut modifier la fiche"
+                UserMessage("Seul le propriétaire peut modifier la fiche")
             );
             ensure!(
                 old.name == c.name.trim() && old.server == c.server.trim(),
-                "Changement d’identité non pris en charge dans ce prototype"
+                UserMessage("Changement d’identité non pris en charge dans ce prototype")
             );
             db.execute(
                 "UPDATE characters SET rp=?1,hrp=?2 WHERE id=?3",
@@ -441,14 +468,17 @@ impl Store {
             return Ok(cid.into());
         }
         let cid = id();
-        db.execute("INSERT INTO characters VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0)", params![cid,uid,c.name.trim(),c.server.trim(),key(&c.name),key(&c.server),c.rp,c.hrp]).context("Ce nom existe peut-être déjà sur ce serveur ; contacte la modération en cas d’usurpation")?;
+        db.execute("INSERT INTO characters VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0)", params![cid,uid,c.name.trim(),c.server.trim(),key(&c.name),key(&c.server),c.rp,c.hrp]).context(UserMessage("Ce nom existe peut-être déjà sur ce serveur ; contacte la modération en cas d’usurpation"))?;
         Ok(cid)
     }
     pub fn moderate(&self, uid: &str, cid: &str, hidden: bool, reason: &str) -> Result<()> {
-        ensure!(self.user(uid)?.moderator, "Réservé à la modération");
+        ensure!(
+            self.user(uid)?.moderator,
+            UserMessage("Réservé à la modération")
+        );
         ensure!(
             !reason.trim().is_empty() && reason.len() <= 1000,
-            "Motif requis, 1000 octets maximum"
+            UserMessage("Motif requis, 1000 octets maximum")
         );
         let mut db = self.db()?;
         let tx = db.transaction()?;
@@ -457,7 +487,7 @@ impl Store {
                 "UPDATE characters SET hidden=?1 WHERE id=?2",
                 params![hidden, cid]
             )? > 0,
-            "Fiche introuvable"
+            UserMessage("Fiche introuvable")
         );
         tx.execute(
             "INSERT INTO moderation VALUES(?1,?2,?3,?4,?5)",
@@ -467,41 +497,71 @@ impl Store {
         Ok(())
     }
     pub fn places(&self, uid: &str) -> Result<Vec<Place>> {
+        self.places_page(uid, 0)
+    }
+
+    pub fn places_page(&self, uid: &str, page: u32) -> Result<Vec<Place>> {
+        ensure!(page <= 100000, UserMessage("Page invalide"));
         let moderator = self.user(uid)?.moderator;
         let db = self.db()?;
-        let mut q=db.prepare("SELECT id,name,description,menu,EXISTS(SELECT 1 FROM managers WHERE pid=places.id AND uid=?1) FROM places ORDER BY name")?;
+        let mut q = db.prepare(
+            "SELECT id,name,EXISTS(SELECT 1 FROM managers WHERE pid=places.id AND uid=?1)
+            FROM places ORDER BY name,id LIMIT ?2 OFFSET ?3",
+        )?;
         let rows = q
-            .query_map([uid], |r| {
+            .query_map(params![uid, PAGE_SIZE, page as usize * PAGE_SIZE], |r| {
                 Ok(Place {
                     id: r.get(0)?,
                     name: r.get(1)?,
-                    description: r.get(2)?,
-                    menu: r.get(3)?,
-                    can_edit: moderator || r.get::<_, bool>(4)?,
+                    can_edit: moderator || r.get::<_, bool>(2)?,
+                    ..Default::default()
                 })
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
+
+    pub fn place(&self, uid: &str, pid: &str) -> Result<Place> {
+        let moderator = self.user(uid)?.moderator;
+        self.db()?.query_row("SELECT id,name,description,menu,EXISTS(SELECT 1 FROM managers WHERE pid=places.id AND uid=?1)
+            FROM places WHERE id=?2", params![uid,pid],|r|Ok(Place{
+            id:r.get(0)?,name:r.get(1)?,description:r.get(2)?,menu:r.get(3)?,can_edit:moderator||r.get::<_,bool>(4)?
+        })).optional()?.context(UserMessage("Lieu introuvable"))
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn find_place(&self, uid: &str, input: &str) -> Result<Place> {
+        self.user(uid)?;
+        let db = self.db()?;
+        let mut q = db.prepare("SELECT id,name FROM places ORDER BY name,id")?;
+        let mut rows = q.query([])?;
+        let search = key(input);
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if id == input || key(&row.get::<_, String>(1)?) == search {
+                return self.place(uid, &id);
+            }
+        }
+        anyhow::bail!(UserMessage(
+            "Lieu introuvable, utilise son nom exact ou son identifiant"
+        ))
+    }
+
     pub fn save_place(&self, uid: &str, p: &Place, pid: Option<&str>) -> Result<String> {
         ensure!(
             !p.name.trim().is_empty()
                 && p.name.len() <= 240
                 && p.menu.len() <= 12000
                 && p.description.len() <= 12000,
-            "Nom requis ou lieu trop long"
+            UserMessage("Nom requis ou lieu trop long")
         );
         let moderator = self.user(uid)?.moderator;
         let db = self.db()?;
         if let Some(pid) = pid {
-            let place = self
-                .places(uid)?
-                .into_iter()
-                .find(|p| p.id == pid)
-                .context("Lieu introuvable")?;
+            let place = self.place(uid, pid)?;
             ensure!(
                 place.can_edit,
-                "Réservé au responsable du lieu et à la modération"
+                UserMessage("Réservé au responsable du lieu et à la modération")
             );
             db.execute(
                 "UPDATE places SET name=?1,description=?2,menu=?3 WHERE id=?4",
@@ -509,7 +569,7 @@ impl Store {
             )?;
             Ok(pid.into())
         } else {
-            ensure!(moderator, "La modération doit créer les lieux");
+            ensure!(moderator, UserMessage("La modération doit créer les lieux"));
             let pid = id();
             db.execute(
                 "INSERT INTO places VALUES(?1,?2,?3,?4)",
@@ -519,11 +579,18 @@ impl Store {
         }
     }
     pub fn manager(&self, uid: &str, pid: &str, guest: &str) -> Result<()> {
-        ensure!(self.user(uid)?.moderator, "Réservé à la modération");
+        ensure!(
+            self.user(uid)?.moderator,
+            UserMessage("Réservé à la modération")
+        );
         self.user(guest)?;
         ensure!(
-            self.places(uid)?.iter().any(|p| p.id == pid),
-            "Lieu introuvable"
+            self.db()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM places WHERE id=?1)",
+                [pid],
+                |r| r.get::<_, bool>(0)
+            )?,
+            UserMessage("Lieu introuvable")
         );
         self.db()?.execute(
             "INSERT OR IGNORE INTO managers VALUES(?1,?2)",
@@ -555,28 +622,28 @@ impl Store {
                 .is_some())
     }
     pub fn scenes(&self, uid: &str) -> Result<Vec<Scene>> {
+        self.scenes_page(uid, 0)
+    }
+
+    pub fn scenes_page(&self, uid: &str, page: u32) -> Result<Vec<Scene>> {
+        ensure!(page <= 100000, UserMessage("Page invalide"));
         self.user(uid)?;
         let db = self.db()?;
-        let mut q =
-            db.prepare("SELECT id,owner,title,private,pid,description FROM scenes ORDER BY title")?;
+        let mut q=db.prepare("SELECT id,title,private,
+            private AND owner<>?1 AND NOT EXISTS(SELECT 1 FROM invitations WHERE sid=scenes.id AND uid=?1)
+            FROM scenes ORDER BY title,id LIMIT ?2 OFFSET ?3")?;
         let rows = q
-            .query_map([], Self::scene_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows.into_iter()
-            .map(|s| {
-                if Self::can_scene(&db, uid, &s)? {
-                    Ok(s)
-                } else {
-                    Ok(Scene {
-                        id: s.id,
-                        title: s.title,
-                        private: true,
-                        locked: true,
-                        ..Default::default()
-                    })
-                }
-            })
-            .collect()
+            .query_map(params![uid, PAGE_SIZE, page as usize * PAGE_SIZE], |r| {
+                Ok(Scene {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    private: r.get(2)?,
+                    locked: r.get(3)?,
+                    ..Default::default()
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
     }
     pub fn scene(&self, uid: &str, sid: &str) -> Result<Scene> {
         self.user(uid)?;
@@ -588,10 +655,10 @@ impl Store {
                 Self::scene_row,
             )
             .optional()?
-            .context("Scène introuvable")?;
+            .context(UserMessage("Scène introuvable"))?;
         ensure!(
             Self::can_scene(&db, uid, &s)?,
-            "Invitation requise pour cette scène privée"
+            UserMessage("Invitation requise pour cette scène privée")
         );
         let mut q=db.prepare("SELECT c.id,c.owner,c.name,c.server,'','',c.hidden FROM presence p JOIN characters c ON c.id=p.cid WHERE p.sid=?1 AND p.expires>?2 AND c.hidden=0 ORDER BY c.name")?;
         s.participants = q
@@ -603,12 +670,16 @@ impl Store {
         self.user(uid)?;
         ensure!(
             !s.title.trim().is_empty() && s.title.len() <= 240 && s.description.len() <= 6000,
-            "Titre requis ou scène trop longue"
+            UserMessage("Titre requis ou scène trop longue")
         );
         if let Some(pid) = &s.place_id {
             ensure!(
-                self.places(uid)?.iter().any(|p| &p.id == pid),
-                "Lieu introuvable"
+                self.db()?.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM places WHERE id=?1)",
+                    [pid],
+                    |r| r.get::<_, bool>(0)
+                )?,
+                UserMessage("Lieu introuvable")
             );
         }
         let sid = id();
@@ -620,7 +691,10 @@ impl Store {
     }
     pub fn invite(&self, uid: &str, sid: &str, guest: &str) -> Result<()> {
         let s = self.scene(uid, sid)?;
-        ensure!(s.owner == uid, "Seul l’organisateur peut inviter");
+        ensure!(
+            s.owner == uid,
+            UserMessage("Seul l’organisateur peut inviter")
+        );
         self.user(guest)?;
         self.db()?.execute(
             "INSERT OR IGNORE INTO invitations VALUES(?1,?2)",
@@ -635,7 +709,7 @@ impl Store {
                 let c = self.character(uid, Some(cid), "", "")?;
                 c.owner == uid && !c.hidden
             },
-            "Choisis un de tes personnages publiés"
+            UserMessage("Choisis un de tes personnages publiés")
         );
         self.db()?.execute("INSERT INTO presence VALUES(?1,?2,?3) ON CONFLICT(cid) DO UPDATE SET sid=excluded.sid,expires=excluded.expires",params![cid,sid,now()+4*3600])?;
         Ok(())

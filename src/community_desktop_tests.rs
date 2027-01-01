@@ -215,3 +215,52 @@ fn oauth_login_and_renewal_preserve_character_and_reject_identity_switch() {
     let raw = std::fs::read_to_string(dir.join("settings.json")).unwrap();
     assert!(!raw.contains(&device) && !raw.contains("123.renewed"));
 }
+
+#[test]
+fn logout_reports_unconfirmed_revocation_and_clears_catalogs() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let dir = root.path().join("community");
+    std::fs::create_dir(&dir).unwrap();
+    let mut config = Config::default();
+    config.updates.check_on_startup = false;
+    std::fs::write(
+        dir.join("settings.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let mut app = App::new_at(&cc, LaunchMode::Community, root.path()).unwrap();
+    app.client.url = "invalid origin".into();
+    app.client.token = "11.fictif".into();
+    app.received(
+        &ctx,
+        Job::Page(Listing::Places, 1),
+        json!([{"id":"p","name":"Salle"}]),
+    )
+    .unwrap();
+    app.received(
+        &ctx,
+        Job::Page(Listing::Scenes, 1),
+        json!([{"id":"s","title":"Essai","private":false,"locked":false}]),
+    )
+    .unwrap();
+    app.received(
+        &ctx,
+        Job::Place,
+        json!({"id":"p","name":"Salle","menu":"Carte"}),
+    )
+    .unwrap();
+    assert_eq!(app.place.as_ref().unwrap().menu, "Carte");
+    assert_eq!(app.scene_page, 1);
+    app.explicit_logout(&ctx);
+    wait(&mut app, &ctx);
+    assert!(app.status.contains("non confirmée"));
+    assert!(
+        app.client.token.is_empty()
+            && app.place.is_none()
+            && app.places.is_empty()
+            && app.scenes.is_empty()
+    );
+    assert_eq!((app.scene_page, app.place_page), (0, 0));
+}
