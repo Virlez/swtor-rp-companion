@@ -456,3 +456,34 @@ fn server_demo_is_local_and_cannot_be_migrated() {
     old_demo.demo().unwrap();
     assert!(open(dir.path(), Some("11")).is_err());
 }
+
+#[test]
+fn oauth_device_session_is_short_rotatable_and_revocable() {
+    use nexus_rp::model::Identity;
+    use nexus_rp::store::{now, Store};
+    let t = tempfile::tempdir().unwrap();
+    let store = Store::community(&t.path().join("guild.sqlite"), "123", false).unwrap();
+    let user = Identity {
+        id: "789".into(),
+        name: "Pilot".into(),
+        moderator: false,
+    };
+    let first = store.issue_oauth(&user, "encrypted").unwrap();
+    assert!(first.expires > now() && first.expires <= now() + 900);
+    assert_eq!(store.authenticate(&first.token).unwrap(), user.id);
+    let saved = store.oauth_device(&first.device).unwrap();
+    assert_eq!(saved.uid, user.id);
+    assert_eq!(saved.encrypted, "encrypted");
+    assert!(store.oauth_device(&first.token).is_err());
+    let renewed = store
+        .renew_oauth(&first.device, &user.id, "rotated")
+        .unwrap();
+    assert_ne!(renewed.token, first.token);
+    assert!(store.authenticate(&first.token).is_err());
+    assert_eq!(store.authenticate(&renewed.token).unwrap(), user.id);
+    assert!(store.renew_oauth(&first.device, "999", "bad").is_err());
+    store.revoke_user(&user.id).unwrap();
+    assert!(store.oauth_device(&first.device).is_err());
+    assert!(store.authenticate(&renewed.token).is_err());
+    assert!(store.renew_oauth(&first.device, &user.id, "bad").is_err());
+}

@@ -35,6 +35,19 @@ pub struct Store {
     permission: Option<bool>,
 }
 
+#[cfg(feature = "server")]
+#[derive(serde::Serialize)]
+pub struct OAuthGrant {
+    pub token: String,
+    pub device: String,
+    pub expires: i64,
+}
+#[cfg(feature = "server")]
+pub struct OAuthDevice {
+    pub uid: String,
+    pub encrypted: String,
+}
+
 impl Store {
     pub fn new(path: impl AsRef<Path>) -> Result<Self> {
         if let Some(p) = path.as_ref().parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -50,6 +63,8 @@ impl Store {
           CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,name TEXT NOT NULL,moderator INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS codes(hash TEXT PRIMARY KEY,uid TEXT NOT NULL,expires INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS tokens(hash TEXT PRIMARY KEY,uid TEXT NOT NULL,expires INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS oauth_devices(hash TEXT PRIMARY KEY,uid TEXT NOT NULL,encrypted TEXT NOT NULL,session TEXT NOT NULL,expires INTEGER NOT NULL,absolute INTEGER NOT NULL);
+          CREATE INDEX IF NOT EXISTS oauth_devices_uid ON oauth_devices(uid);
           CREATE TABLE IF NOT EXISTS characters(id TEXT PRIMARY KEY,owner TEXT NOT NULL,name TEXT NOT NULL,server TEXT NOT NULL,name_key TEXT NOT NULL,server_key TEXT NOT NULL,rp TEXT NOT NULL,hrp TEXT NOT NULL,hidden INTEGER NOT NULL DEFAULT 0,UNIQUE(server_key,name_key));
           CREATE TABLE IF NOT EXISTS places(id TEXT PRIMARY KEY,name TEXT NOT NULL,description TEXT NOT NULL,menu TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS managers(pid TEXT NOT NULL,uid TEXT NOT NULL,PRIMARY KEY(pid,uid));
@@ -110,7 +125,7 @@ impl Store {
         {
             tx.execute("INSERT INTO community VALUES(?)", [guild])?;
             tx.execute_batch(
-                "DELETE FROM codes; DELETE FROM tokens; UPDATE users SET moderator=0;",
+                "DELETE FROM codes; DELETE FROM tokens; DELETE FROM oauth_devices; UPDATE users SET moderator=0;",
             )?;
         }
         tx.commit()?;
@@ -135,6 +150,10 @@ impl Store {
         let db = self.db()?;
         db.execute("DELETE FROM codes WHERE expires<=?", [now()])?;
         db.execute("DELETE FROM tokens WHERE expires<=?", [now()])?;
+        db.execute(
+            "DELETE FROM oauth_devices WHERE expires<=?1 OR absolute<=?1",
+            [now()],
+        )?;
         Ok(())
     }
     fn db(&self) -> Result<Connection> {
@@ -212,6 +231,103 @@ impl Store {
     pub fn logout(&self, token: &str) -> Result<()> {
         self.db()?
             .execute("DELETE FROM tokens WHERE hash=?1", [hash(token)])?;
+        Ok(())
+    }
+    #[cfg(feature = "server")]
+    pub fn issue_oauth(&self, user: &Identity, encrypted: &str) -> Result<OAuthGrant> {
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let at = now();
+        tx.execute(
+            "DELETE FROM oauth_devices WHERE expires<=? OR absolute<=?",
+            params![at, at],
+        )?;
+        tx.execute(
+            "INSERT INTO users VALUES(?1,?2,0) ON CONFLICT(id) DO UPDATE SET name=excluded.name",
+            params![user.id, user.name],
+        )?;
+        let count: i64 = tx.query_row(
+            "SELECT count(*) FROM oauth_devices WHERE uid=?",
+            [&user.id],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            count < 20,
+            "Trop d'appareils connectés ; déconnecte un ancien appareil"
+        );
+        let device = self.issue();
+        let token = self.issue();
+        let expires = at + 900;
+        tx.execute(
+            "INSERT INTO tokens VALUES(?1,?2,?3)",
+            params![hash(&token), user.id, expires],
+        )?;
+        tx.execute(
+            "INSERT INTO oauth_devices VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                hash(&device),
+                user.id,
+                encrypted,
+                hash(&token),
+                at + 30 * 86400,
+                at + 90 * 86400
+            ],
+        )?;
+        tx.commit()?;
+        Ok(OAuthGrant {
+            token,
+            device,
+            expires,
+        })
+    }
+    #[cfg(feature = "server")]
+    pub fn oauth_device(&self, device: &str) -> Result<OAuthDevice> {
+        self.db()?.query_row("SELECT uid,encrypted FROM oauth_devices WHERE hash=?1 AND expires>?2 AND absolute>?2",params![hash(device),now()], |r| Ok(OAuthDevice {uid:r.get(0)?, encrypted:r.get(1)?})).optional()?.context("Connexion Discord expirée ou révoquée")
+    }
+    #[cfg(feature = "server")]
+    pub fn update_oauth_provider(&self, device: &str, uid: &str, encrypted: &str) -> Result<()> {
+        ensure!(self.db()?.execute("UPDATE oauth_devices SET encrypted=?1 WHERE hash=?2 AND uid=?3 AND expires>?4 AND absolute>?4", params![encrypted,hash(device),uid,now()])?==1, "Connexion Discord expirée ou révoquée");
+        Ok(())
+    }
+    #[cfg(feature = "server")]
+    pub fn renew_oauth(&self, device: &str, uid: &str, encrypted: &str) -> Result<OAuthGrant> {
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let at = now();
+        let (old, absolute): (String,i64) = tx.query_row("SELECT session,absolute FROM oauth_devices WHERE hash=?1 AND uid=?2 AND expires>?3 AND absolute>?3",params![hash(device),uid,at],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.context("Connexion Discord expirée ou révoquée")?;
+        let token = self.issue();
+        let expires = (at + 900).min(absolute);
+        tx.execute("DELETE FROM tokens WHERE hash=?", [&old])?;
+        tx.execute(
+            "INSERT INTO tokens VALUES(?1,?2,?3)",
+            params![hash(&token), uid, expires],
+        )?;
+        tx.execute(
+            "UPDATE oauth_devices SET encrypted=?1, session=?2, expires=?3 WHERE hash=?4",
+            params![
+                encrypted,
+                hash(&token),
+                (at + 30 * 86400).min(absolute),
+                hash(device)
+            ],
+        )?;
+        tx.commit()?;
+        Ok(OAuthGrant {
+            token,
+            device: device.into(),
+            expires,
+        })
+    }
+    #[cfg(feature = "server")]
+    pub fn logout_oauth(&self, device: &str) -> Result<()> {
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM tokens WHERE hash IN(SELECT session FROM oauth_devices WHERE hash=?1)",
+            [hash(device)],
+        )?;
+        tx.execute("DELETE FROM oauth_devices WHERE hash=?1", [hash(device)])?;
+        tx.commit()?;
         Ok(())
     }
     fn character_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Character> {
@@ -605,6 +721,7 @@ impl Store {
         let tx = db.transaction()?;
         tx.execute("DELETE FROM tokens WHERE uid=?1", [uid])?;
         tx.execute("DELETE FROM codes WHERE uid=?1", [uid])?;
+        tx.execute("DELETE FROM oauth_devices WHERE uid=?1", [uid])?;
         tx.commit()?;
         Ok(())
     }
