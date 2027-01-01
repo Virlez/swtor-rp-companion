@@ -153,6 +153,11 @@ impl Default for RoomPanel {
             address: std::env::var("NEXUS_ROOM_URL")
                 .ok()
                 .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    std::env::var("NEXUS_SHARED_URL")
+                        .ok()
+                        .filter(|v| !v.is_empty())
+                })
                 .unwrap_or_else(|| option_env!("NEXUS_SHARED_URL").unwrap_or_default().into()),
             room_name: "Room RP".into(),
             nickname: String::new(),
@@ -398,11 +403,16 @@ impl RoomPanel {
     }
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, name: &str, formula: &str, mode: &RollMode) {
         self.tick(ui.ctx());
+        let width = ui.available_width();
         theme::card().show(ui, |ui| {
-            ui.heading("Rooms de dés");
-            if self.pending {
-                ui.spinner();
-            }
+            ui.set_width((width - 34.).max(0.));
+            ui.horizontal(|ui| {
+                ui.heading("Rooms de dés");
+                // Background reads must not shift controls under the cursor.
+                if self.user_busy() {
+                    ui.spinner();
+                }
+            });
             if !self.status.is_empty() {
                 ui.label(&self.status);
             }
@@ -740,5 +750,63 @@ mod tests {
         drop(guest);
         let _ = stop.send(());
         server.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod ux_tests {
+    use super::*;
+    #[test]
+    fn background_poll_does_not_move_room_controls() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, theme::Appearance::default());
+        let mut panel = RoomPanel::default();
+        panel.set_access(
+            RoomAccess {
+                token: "qa-token".into(),
+                code: "QATESTROOM".into(),
+                member_id: "qa".into(),
+                room: RoomSnapshot {
+                    id: "test".into(),
+                    name: "QA Room".into(),
+                    expires: 0,
+                    is_host: false,
+                    members: vec![],
+                    rolls: vec![],
+                },
+            },
+            "https://nexus.example".into(),
+        );
+        panel.next_poll = Instant::now() + Duration::from_secs(60);
+        let mut y = vec![];
+        for pending in [false, true] {
+            panel.pending = pending;
+            panel.pending_action = pending.then_some(Action::Poll);
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(614., 300.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| panel.show(ui, "QA", "2d6", &RollMode::default()));
+                },
+            );
+            let pos = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == "Copier le code" => {
+                        Some(t.visual_bounding_rect().top())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            y.push(pos);
+        }
+        assert!((y[0] - y[1]).abs() <= 1., "poll moved the controls: {y:?}");
     }
 }

@@ -38,6 +38,8 @@ pub(crate) struct DicePanel {
     quantity: u32,
     modifier: i32,
     expert: bool,
+    compact_sidebar: bool,
+    confirm_remove: Option<String>,
 }
 
 impl DicePanel {
@@ -64,6 +66,8 @@ impl DicePanel {
             quantity: 1,
             modifier: 0,
             expert: false,
+            compact_sidebar: false,
+            confirm_remove: None,
         })
     }
 
@@ -89,6 +93,8 @@ impl DicePanel {
         self.observer = observer;
         self.formula.clear();
         self.favorite_name.clear();
+        self.confirm_remove = None;
+        self.compact_sidebar = false;
         self.mode = RollMode::default();
         self.source = LocalSource::Crypto;
         self.quantity = 1;
@@ -188,6 +194,56 @@ impl DicePanel {
         Ok(())
     }
 
+    fn add_die(&mut self, sides: u32) {
+        if !self.expert {
+            // Merge only a single plain positive group of the same type.
+            // Never rewrite a signed, advanced or multi-formula expression.
+            if let Some((count, existing)) = self.formula.trim().split_once('d') {
+                if count.chars().all(|c| c.is_ascii_digit())
+                    && existing.parse::<u32>().ok() == Some(sides)
+                {
+                    if let Ok(count) = count.parse::<u32>() {
+                        if count > 0 && count <= 100 {
+                            if let Some(total) =
+                                count.checked_add(self.quantity).filter(|n| *n <= 100)
+                            {
+                                self.formula = format!("{total}d{sides}");
+                            } else {
+                                self.status = "Maximum 100 dés par formule.".into();
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        if !self.formula.trim().is_empty() {
+            self.formula.push('+');
+        }
+        self.formula.push_str(&format!("{}d{sides}", self.quantity));
+    }
+
+    fn mode_warning(&self) -> Option<&'static str> {
+        let (request, mode) = rollz_core::prepare_roll(
+            self.formula.trim(),
+            self.mode.clone(),
+            &rollz_core::RollLimits::default(),
+        )
+        .ok()?;
+        let groups = request.formulas[0]
+            .tokens
+            .iter()
+            .filter(|t| matches!(t, Token::Dice { .. }))
+            .count();
+        if mode.success_mode && groups > 1 {
+            Some("Pair/Impair : seul le premier groupe de dés est lancé. Les autres sont ignorés.")
+        } else if mode.advantage_mode != AdvantageMode::None && groups > 1 {
+            Some("Avantage/Désavantage : seul le premier groupe bénéficie du mode.")
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -202,24 +258,69 @@ impl DicePanel {
         if observer.is_none() && self.side_tab == SideTab::Favorites {
             self.side_tab = SideTab::Rooms;
         }
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             ui.label(RichText::new("ROLLZ").size(23.).strong().color(theme::GOLD));
             theme::caption(ui, "LANCEUR DE DÉS");
-            if observer.is_some() {
-                theme::badge(ui, name, theme::TEAL);
-            } else {
-                theme::badge(ui, "INVITÉ", theme::MUTED);
-            }
+            let display = if observer.is_some() { name } else { "INVITÉ" };
+            ui.add(
+                egui::Label::new(RichText::new(display).color(theme::TEAL).size(12.)).truncate(),
+            )
+            .on_hover_text(display);
             if self.room.joined() {
                 theme::badge(ui, "ROOM CONNECTÉE", theme::TEAL);
             }
         });
-        egui::ScrollArea::vertical()
-            .id_salt("dice-panel")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let width = ui.available_width();
-                if width >= 740. {
+        let compact = ui.available_width() < 740. || ui.available_height() < 380.;
+        if compact {
+            ui.horizontal_wrapped(|ui| {
+                if ui.selectable_label(!self.compact_sidebar, "Jet").clicked() {
+                    self.compact_sidebar = false;
+                }
+                for (tab, label) in [
+                    (SideTab::Favorites, "Favoris"),
+                    (SideTab::Rooms, "Room"),
+                    (SideTab::History, "Historique"),
+                ] {
+                    if ui
+                        .selectable_label(self.compact_sidebar && self.side_tab == tab, label)
+                        .clicked()
+                    {
+                        self.compact_sidebar = true;
+                        self.side_tab = tab;
+                    }
+                }
+            });
+            if !self.compact_sidebar {
+                self.roll_actions(ui, observer.is_some(), true);
+                if let Some(batch) = &self.last {
+                    ui.label(
+                        RichText::new(format!("Dernier jet · {}", summary(batch)))
+                            .strong()
+                            .color(theme::GOLD),
+                    );
+                }
+            }
+            egui::ScrollArea::vertical()
+                .id_salt(if self.compact_sidebar {
+                    "dice-compact-side"
+                } else {
+                    "dice-compact-jet"
+                })
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if self.compact_sidebar {
+                        self.side_content(ui, observer.as_deref(), name);
+                    } else {
+                        self.composer(ui, observer.is_some(), false);
+                        self.result_panel(ui);
+                    }
+                });
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("dice-panel")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let width = ui.available_width();
                     let left = (width - 12.) * 0.60;
                     ui.horizontal_top(|ui| {
                         ui.allocate_ui_with_layout(
@@ -227,7 +328,7 @@ impl DicePanel {
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 ui.set_width(left);
-                                self.composer(ui, observer.is_some());
+                                self.composer(ui, observer.is_some(), true);
                                 self.result_panel(ui);
                             },
                         );
@@ -239,101 +340,259 @@ impl DicePanel {
                             },
                         );
                     });
-                } else {
-                    self.composer(ui, observer.is_some());
-                    self.result_panel(ui);
-                    self.sidebar(ui, observer.as_deref(), name);
-                }
-            });
+                });
+        }
     }
 
-    fn composer(&mut self, ui: &mut egui::Ui, has_actor: bool) {
-        theme::card().inner_margin(12).show(ui,|ui|{
+    fn composer(&mut self, ui: &mut egui::Ui, has_actor: bool, show_actions: bool) {
+        theme::card().inner_margin(12).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y=6.;
-            ui.spacing_mut().button_padding.y=5.;
-            ui.horizontal(|ui|{
-                theme::caption(ui,"CONSTRUIRE UN JET");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                    ui.selectable_value(&mut self.expert,true,"Expert");
-                    ui.selectable_value(&mut self.expert,false,"Classique");
+            ui.spacing_mut().item_spacing.y = 6.;
+            ui.spacing_mut().button_padding.y = 5.;
+            ui.horizontal(|ui| {
+                theme::caption(ui, "CONSTRUIRE UN JET");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.selectable_value(&mut self.expert, true, "Expert");
+                    ui.selectable_value(&mut self.expert, false, "Classique");
                 });
             });
-            ui.add(egui::TextEdit::singleline(&mut self.formula)
-                .font(egui::FontId::monospace(19.))
-                .hint_text("Ex. 2d6 + 3").char_limit(500).desired_width(f32::INFINITY));
-            ui.horizontal_wrapped(|ui|{
-                ui.weak("Quantité");
-                if ui.small_button("−").clicked(){self.quantity=self.quantity.saturating_sub(1).max(1);}
-                ui.add(egui::DragValue::new(&mut self.quantity).range(1..=100).prefix("× "));
-                if ui.small_button("+").clicked(){self.quantity=(self.quantity+1).min(100);}
-                ui.weak("Modif.");
-                if ui.small_button("−").clicked(){self.modifier=(self.modifier-1).max(-9999);}
-                ui.add(egui::DragValue::new(&mut self.modifier).range(-9999..=9999));
-                if ui.small_button("+").clicked(){self.modifier=(self.modifier+1).min(9999);}
-                if ui.button("Ajouter").on_hover_text("Ajouter le modificateur à la formule").clicked() && self.modifier!=0 {
-                    self.formula.push_str(&format!("{:+}",self.modifier));
-                }
-                if ui.button("Effacer").clicked(){self.formula.clear();self.modifier=0;self.quantity=1;}
+            ui.add(
+                egui::TextEdit::singleline(&mut self.formula)
+                    .font(egui::FontId::monospace(19.))
+                    .hint_text("Ex. 2d6 + 3")
+                    .char_limit(500)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6., 6.);
+                ui.spacing_mut().interact_size.y = 28.;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(208., 28.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label("Quantité");
+                        if ui
+                            .add_sized([32., 28.], egui::Button::new("−"))
+                            .on_hover_text("Diminuer la quantité")
+                            .clicked()
+                        {
+                            self.quantity = self.quantity.saturating_sub(1).max(1);
+                        }
+                        ui.add_sized(
+                            [58., 28.],
+                            egui::DragValue::new(&mut self.quantity)
+                                .range(1..=100)
+                                .prefix("× "),
+                        );
+                        if ui
+                            .add_sized([32., 28.], egui::Button::new("+"))
+                            .on_hover_text("Augmenter la quantité")
+                            .clicked()
+                        {
+                            self.quantity = (self.quantity + 1).min(100);
+                        }
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(190., 28.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label("Modif.");
+                        if ui
+                            .add_sized([32., 28.], egui::Button::new("−"))
+                            .on_hover_text("Diminuer le modificateur")
+                            .clicked()
+                        {
+                            self.modifier = (self.modifier - 1).max(-9999);
+                        }
+                        ui.add_sized(
+                            [58., 28.],
+                            egui::DragValue::new(&mut self.modifier).range(-9999..=9999),
+                        );
+                        if ui
+                            .add_sized([32., 28.], egui::Button::new("+"))
+                            .on_hover_text("Augmenter le modificateur")
+                            .clicked()
+                        {
+                            self.modifier = (self.modifier + 1).min(9999);
+                        }
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(158., 28.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        if ui
+                            .add_sized([76., 28.], egui::Button::new("Ajouter"))
+                            .on_hover_text("Ajouter le modificateur à la formule")
+                            .clicked()
+                            && self.modifier != 0
+                        {
+                            self.formula.push_str(&format!("{:+}", self.modifier));
+                        }
+                        if ui
+                            .add_sized([76., 28.], egui::Button::new("Effacer"))
+                            .clicked()
+                        {
+                            self.formula.clear();
+                            self.modifier = 0;
+                            self.quantity = 1;
+                            self.status.clear();
+                        }
+                    },
+                );
             });
-            ui.horizontal_wrapped(|ui|{
-                ui.spacing_mut().item_spacing=egui::vec2(6.,6.);
-                for sides in [4,6,8,10,12,20,100] {
-                    if die_button(ui,sides).clicked() {
-                        if !self.formula.trim().is_empty(){self.formula.push('+');}
-                        self.formula.push_str(&format!("{}d{sides}",self.quantity));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6., 6.);
+                for sides in [4, 6, 8, 10, 12, 20, 100] {
+                    if die_button(ui, sides).clicked() {
+                        self.add_die(sides);
                     }
                 }
             });
             if self.expert {
-                ui.horizontal_wrapped(|ui|{
-                    for (token,help) in [("R","Relancer les dés inférieurs ou égaux"),(">=","Seuil de réussite"),(";","Formule suivante"),("x","Répétition : nombre x formule"),("-","Soustraire")] {
-                        if ui.button(token).on_hover_text(help).clicked(){self.formula.push_str(token);}
+                ui.horizontal_wrapped(|ui| {
+                    for (token, help) in [
+                        ("R", "Relancer les dés inférieurs ou égaux"),
+                        (">=", "Seuil de réussite"),
+                        (";", "Formule suivante"),
+                        ("x", "Répétition : nombre x formule"),
+                        ("-", "Soustraire"),
+                    ] {
+                        if ui.button(token).on_hover_text(help).clicked() {
+                            self.formula.push_str(token);
+                        }
                     }
                 });
             }
             ui.separator();
-            theme::caption(ui,"MODE DE JEU");
-            let mut selected=if self.mode.success_mode {3}else{match self.mode.advantage_mode{AdvantageMode::None=>0,AdvantageMode::Advantage=>1,AdvantageMode::Disadvantage=>2}};
-            ui.horizontal_wrapped(|ui|{
-                ui.spacing_mut().button_padding=egui::vec2(7.,6.);
-                for (value,label) in ["Normal","Avantage","Désavantage","Pair/Impair"].iter().enumerate(){
-                    ui.selectable_value(&mut selected,value,*label);
+            theme::caption(ui, "MODE DE JEU");
+            let mut selected = if self.mode.success_mode {
+                3
+            } else {
+                match self.mode.advantage_mode {
+                    AdvantageMode::None => 0,
+                    AdvantageMode::Advantage => 1,
+                    AdvantageMode::Disadvantage => 2,
+                }
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().button_padding = egui::vec2(7., 6.);
+                for (value, label) in ["Normal", "Avantage", "Désavantage", "Pair/Impair"]
+                    .iter()
+                    .enumerate()
+                {
+                    ui.selectable_value(&mut selected, value, *label);
                 }
             });
-            self.mode=RollMode{advantage_mode:match selected{1=>AdvantageMode::Advantage,2=>AdvantageMode::Disadvantage,_=>AdvantageMode::None},success_mode:selected==3};
-            ui.horizontal_wrapped(|ui|{
-                theme::caption(ui,"ALÉATOIRE PRIVÉ");
-                egui::ComboBox::from_id_salt("dice-source").selected_text(match self.source{
-                    LocalSource::Crypto=>"Crypto locale",LocalSource::PreferRandomOrg=>"RANDOM.ORG + secours",LocalSource::TrueRandomOnly=>"RANDOM.ORG strict",
-                }).show_ui(ui,|ui|{
-                    ui.selectable_value(&mut self.source,LocalSource::Crypto,"Crypto locale");
-                    ui.add_enabled_ui(self.contact.is_some(),|ui|{
-                        ui.selectable_value(&mut self.source,LocalSource::PreferRandomOrg,"RANDOM.ORG + secours");
-                        ui.selectable_value(&mut self.source,LocalSource::TrueRandomOnly,"RANDOM.ORG strict");
+            self.mode = RollMode {
+                advantage_mode: match selected {
+                    1 => AdvantageMode::Advantage,
+                    2 => AdvantageMode::Disadvantage,
+                    _ => AdvantageMode::None,
+                },
+                success_mode: selected == 3,
+            };
+            ui.horizontal_wrapped(|ui| {
+                theme::caption(ui, "ALÉATOIRE PRIVÉ");
+                egui::ComboBox::from_id_salt("dice-source")
+                    .selected_text(match self.source {
+                        LocalSource::Crypto => "Crypto locale",
+                        LocalSource::PreferRandomOrg => "RANDOM.ORG + secours",
+                        LocalSource::TrueRandomOnly => "RANDOM.ORG strict",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.source, LocalSource::Crypto, "Crypto locale");
+                        ui.add_enabled_ui(self.contact.is_some(), |ui| {
+                            ui.selectable_value(
+                                &mut self.source,
+                                LocalSource::PreferRandomOrg,
+                                "RANDOM.ORG + secours",
+                            );
+                            ui.selectable_value(
+                                &mut self.source,
+                                LocalSource::TrueRandomOnly,
+                                "RANDOM.ORG strict",
+                            );
+                        });
                     });
-                });
             });
-            let validity=dice::validate(&self.formula,&self.mode);
-            ui.horizontal_wrapped(|ui|{
-                let room=self.room.joined();
-                let button=egui::Button::new(RichText::new("Lancer en privé").strong().color(Color32::from_rgb(10,18,27)))
-                    .fill(theme::GOLD).min_size(egui::vec2(if room {145.}else{ui.available_width()},44.));
-                if ui.add_enabled(validity.is_ok()&&!self.pending&&has_actor,button).clicked(){
-                    if let Err(e)=self.launch(ui.ctx()){self.status=e.to_string();}
-                }
-                if room && ui.add_enabled(self.room.can_roll(&self.formula,&self.mode),
-                    egui::Button::new(RichText::new("Lancer dans la room").strong().color(Color32::from_rgb(10,18,27))).fill(theme::TEAL).min_size(egui::vec2(145.,44.))).clicked(){
-                    if let Err(e)=self.room.share_roll(ui.ctx(),&self.formula,&self.mode){self.status=e.to_string();}
-                }
-                if self.pending{ui.spinner();}
-            });
-            if !self.formula.trim().is_empty() {
-                if let Err(error)=validity{ui.small(RichText::new(error.to_string()).color(theme::MUTED));}
+            if show_actions {
+                self.roll_actions(ui, has_actor, false);
             }
-            if !has_actor {ui.weak("Choisis un personnage pour les jets privés et favoris. Les rooms acceptent un pseudo.");}
-            else if !self.status.is_empty(){ui.label(&self.status);}
         });
+    }
+
+    fn roll_actions(&mut self, ui: &mut egui::Ui, has_actor: bool, compact: bool) {
+        let validity = dice::validate(&self.formula, &self.mode);
+        if let Some(warning) = self.mode_warning() {
+            ui.label(RichText::new(warning).size(12.).color(theme::GOLD));
+        } else if !self.formula.trim().is_empty() {
+            if let Err(error) = &validity {
+                ui.label(
+                    RichText::new(error.to_string())
+                        .size(12.)
+                        .color(Color32::LIGHT_RED),
+                );
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            let room = self.room.joined();
+            let button = egui::Button::new(
+                RichText::new("Lancer en privé")
+                    .strong()
+                    .color(Color32::from_rgb(10, 18, 27)),
+            )
+            .fill(theme::GOLD)
+            .min_size(egui::vec2(
+                if room { 145. } else { ui.available_width() },
+                if compact { 32. } else { 42. },
+            ));
+            if ui
+                .add_enabled(validity.is_ok() && !self.pending && has_actor, button)
+                .clicked()
+            {
+                if let Err(e) = self.launch(ui.ctx()) {
+                    self.status = e.to_string();
+                }
+            }
+            if room
+                && ui
+                    .add_enabled(
+                        self.room.can_roll(&self.formula, &self.mode),
+                        egui::Button::new(
+                            RichText::new("Lancer dans la room")
+                                .strong()
+                                .color(Color32::from_rgb(10, 18, 27)),
+                        )
+                        .fill(theme::TEAL)
+                        .min_size(egui::vec2(145., if compact { 32. } else { 42. })),
+                    )
+                    .clicked()
+            {
+                if let Err(e) = self.room.share_roll(ui.ctx(), &self.formula, &self.mode) {
+                    self.status = e.to_string();
+                }
+            }
+            if self.pending {
+                ui.spinner();
+            }
+        });
+        if !has_actor {
+            ui.label(
+                RichText::new(
+                    "Choisis un personnage pour les jets privés ; les rooms acceptent un pseudo.",
+                )
+                .size(12.)
+                .color(theme::MUTED),
+            );
+        } else if !self.status.is_empty() {
+            ui.add(
+                egui::Label::new(RichText::new(&self.status).size(12.).color(theme::MUTED))
+                    .truncate(),
+            )
+            .on_hover_text(&self.status);
+        }
     }
 
     fn result_panel(&self, ui: &mut egui::Ui) {
@@ -359,6 +618,9 @@ impl DicePanel {
             ui.selectable_value(&mut self.side_tab, SideTab::Rooms, "Room");
             ui.selectable_value(&mut self.side_tab, SideTab::History, "Historique");
         });
+        self.side_content(ui, observer, name);
+    }
+    fn side_content(&mut self, ui: &mut egui::Ui, observer: Option<&str>, name: &str) {
         match self.side_tab {
             SideTab::Favorites => self.favorites_ui(ui, observer),
             SideTab::Rooms => self.room.show(ui, name, &self.formula, &self.mode),
@@ -425,14 +687,20 @@ impl DicePanel {
                                 {
                                     self.formula = favorite.formula.clone();
                                     self.mode = favorite.mode.clone();
+                                    self.compact_sidebar = false;
                                 }
                                 ui.label(RichText::new(&favorite.formula).monospace().small());
+                                ui.label(
+                                    RichText::new(favorite_mode_label(favorite))
+                                        .small()
+                                        .color(theme::TEAL),
+                                );
                             });
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui
-                                        .small_button("×")
+                                        .add_sized([100., 28.], egui::Button::new("Supprimer…"))
                                         .on_hover_text("Supprimer ce favori")
                                         .clicked()
                                     {
@@ -444,10 +712,23 @@ impl DicePanel {
                     });
             }
             if let Some(name) = remove {
-                match self.book.delete_favorite(actor, &name) {
-                    Ok(_) => self.refresh(),
-                    Err(e) => self.status = e.to_string(),
-                };
+                self.confirm_remove = Some(name);
+            }
+            if let Some(name) = self.confirm_remove.clone() {
+                ui.separator();
+                ui.label(format!("Supprimer le favori « {name} » ?"));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Confirmer la suppression").clicked() {
+                        self.confirm_remove = None;
+                        match self.book.delete_favorite(actor, &name) {
+                            Ok(_) => self.refresh(),
+                            Err(e) => self.status = e.to_string(),
+                        }
+                    }
+                    if ui.button("Annuler").clicked() {
+                        self.confirm_remove = None;
+                    }
+                });
             }
         });
     }
@@ -467,10 +748,56 @@ impl DicePanel {
                         .clicked()
                     {
                         self.last = Some(entry.batch.clone());
+                        self.compact_sidebar = false;
                     }
                 });
             }
         });
+    }
+}
+
+fn favorite_mode_label(favorite: &DiceFavorite) -> &'static str {
+    if favorite.mode.success_mode || favorite.mode.advantage_mode != AdvantageMode::None {
+        return mode_label(&favorite.mode);
+    }
+    if let Ok((request, _)) = rollz_core::prepare_roll(
+        &favorite.formula,
+        favorite.mode.clone(),
+        &rollz_core::RollLimits::default(),
+    ) {
+        let mut threshold = false;
+        let mut reroll = false;
+        for token in request.formulas.iter().flat_map(|f| &f.tokens) {
+            if let Token::Dice {
+                success_threshold,
+                reroll_at_or_below,
+                ..
+            } = token
+            {
+                threshold |= success_threshold.is_some();
+                reroll |= reroll_at_or_below.is_some();
+            }
+        }
+        match (threshold, reroll) {
+            (true, true) => "Seuil + relance",
+            (true, false) => "Seuil de réussite",
+            (false, true) => "Relance",
+            _ => mode_label(&favorite.mode),
+        }
+    } else {
+        mode_label(&favorite.mode)
+    }
+}
+
+fn mode_label(mode: &RollMode) -> &'static str {
+    if mode.success_mode {
+        "Pair/Impair"
+    } else {
+        match mode.advantage_mode {
+            AdvantageMode::None => "Normal",
+            AdvantageMode::Advantage => "Avantage",
+            AdvantageMode::Disadvantage => "Désavantage",
+        }
     }
 }
 
@@ -551,6 +878,40 @@ pub(crate) fn render_batch(ui: &mut egui::Ui, batch: &RollBatch) {
     for (index, execution) in batch.executions.iter().enumerate() {
         let result = &execution.result;
         ui.push_id(index, |ui| {
+            if ui.available_width() < 540. {
+                ui.label(
+                    RichText::new(total_text(result))
+                        .size(26.)
+                        .strong()
+                        .color(theme::GOLD),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(&execution.formula).monospace().strong())
+                            .truncate(),
+                    )
+                    .on_hover_text(&execution.formula);
+                    theme::badge(
+                        ui,
+                        match result.random_source {
+                            Some(RandomSource::Randomorg) => "RANDOM.ORG",
+                            Some(RandomSource::Crypto) => "CRYPTO SYSTÈME",
+                            None => "SOURCE NON RENSEIGNÉE",
+                        },
+                        theme::TEAL,
+                    );
+                });
+                if result.critical_failure == Some(true) {
+                    ui.label(RichText::new("Échec critique").color(Color32::LIGHT_RED));
+                }
+                if batch.executions.len() == 1 {
+                    render_details(ui, result);
+                } else {
+                    egui::CollapsingHeader::new("Détail des dés")
+                        .show(ui, |ui| render_details(ui, result));
+                }
+                return;
+            }
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     theme::caption(
@@ -626,19 +987,32 @@ fn render_details(ui: &mut egui::Ui, result: &rollz_core::RollResult) {
                         };
                         let label = if detail.reroll_mask.get(i) == Some(&true) {
                             format!(
-                                "{} → {value}",
+                                "{} -> {value}",
                                 detail.original_rolls.get(i).copied().unwrap_or(value)
                             )
                         } else {
                             value.to_string()
                         };
+                        // Frames measure after their contents; explicitly wrap a complete chip before allocating it.
+                        let chip_width = ui
+                            .painter()
+                            .layout_no_wrap(label.clone(), egui::FontId::proportional(15.), color)
+                            .size()
+                            .x
+                            + 22.;
+                        if ui.available_size_before_wrap().x < chip_width {
+                            ui.end_row();
+                        }
                         egui::Frame::NONE
                             .fill(color.gamma_multiply(0.10))
                             .stroke(egui::Stroke::new(1_f32, color.gamma_multiply(0.45)))
                             .corner_radius(6)
                             .inner_margin(egui::Margin::symmetric(8, 4))
                             .show(ui, |ui| {
-                                ui.label(RichText::new(label).strong().color(color));
+                                ui.add(
+                                    egui::Label::new(RichText::new(label).strong().color(color))
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                );
                             });
                     }
                     ui.weak(format!("= {}", detail.subtotal));
@@ -716,5 +1090,224 @@ mod tests {
         panel.synchronize(Some("bob".into()));
         assert!(panel.mini_notice(&ctx).is_none());
         assert!(panel.history.is_empty() && panel.last.is_none());
+    }
+}
+
+#[cfg(test)]
+mod ux_tests {
+    use super::*;
+    use eframe::egui::epaint::{ClippedShape, Shape};
+    fn draw(
+        panel: &mut DicePanel,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Vec<ClippedShape> {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1044., 532.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| panel.show(ui, Some("actor".into()), "QA", ""));
+            },
+        )
+        .shapes
+    }
+    fn text_position(shapes: &[ClippedShape], label: &str) -> egui::Pos2 {
+        fn find(s: &Shape, label: &str) -> Option<egui::Pos2> {
+            match s {
+                Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                Shape::Vec(ss) => ss.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        shapes
+            .iter()
+            .find_map(|s| find(&s.shape, label))
+            .unwrap_or_else(|| panic!("Missing {label}"))
+    }
+    fn click(panel: &mut DicePanel, ctx: &egui::Context, label: &str) {
+        let s = draw(panel, ctx, vec![]);
+        let p = text_position(&s, label);
+        draw(
+            panel,
+            ctx,
+            vec![
+                egui::Event::PointerMoved(p),
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        draw(
+            panel,
+            ctx,
+            vec![egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+    #[test]
+    fn narrow_room_roll_details_fit_all_dice_inside_column() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut draws = 0;
+        let batch = runtime
+            .block_on(rollz_core::execute_roll(
+                "6d6R2>=4",
+                RollMode::default(),
+                |count, _| {
+                    draws += 1;
+                    std::future::ready(Ok(vec![if draws == 1 { 1 } else { 5 }; count as usize]))
+                },
+            ))
+            .unwrap();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, theme::Appearance::default());
+        let mut shapes = vec![];
+        for _ in 0..3 {
+            shapes = ctx
+                .run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(390., 520.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| render_batch(ui, &batch));
+                    },
+                )
+                .shapes;
+        }
+        let dice = shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == "1 -> 5" => {
+                    Some((t.visual_bounding_rect(), s.clip_rect))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(dice.len(), 6);
+        assert!(
+            dice.iter().all(|(r, c)| c.expand(1.).contains_rect(*r)),
+            "dice clipped: {dice:?}"
+        );
+    }
+    #[test]
+    fn reroll_result_uses_glyphs_supported_by_native_font() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut draws = 0;
+        let batch = runtime
+            .block_on(rollz_core::execute_roll(
+                "1d6R2>=4",
+                RollMode::default(),
+                |count, sides| {
+                    assert_eq!((count, sides), (1, 6));
+                    draws += 1;
+                    std::future::ready(Ok(vec![if draws == 1 { 2 } else { 5 }]))
+                },
+            ))
+            .unwrap();
+        assert_eq!(draws, 2);
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, theme::Appearance::default());
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default()
+                .show(ctx, |ui| render_details(ui, &batch.executions[0].result));
+        });
+        let labels = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t)
+                    if t.galley.text().starts_with("2 ") && t.galley.text().ends_with(" 5") =>
+                {
+                    Some(t.galley.text())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(labels.len(), 1);
+        assert!(
+            ctx.fonts(|f| f.has_glyphs(&egui::FontId::proportional(15.), labels[0])),
+            "missing glyph in {labels:?}"
+        );
+    }
+    #[test]
+    fn quantity_and_modifier_stepper_controls_share_a_centerline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut panel = DicePanel::new(&dir.path().join("dice.sqlite")).unwrap();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, theme::Appearance::default());
+        draw(&mut panel, &ctx, vec![]);
+        let shapes = draw(&mut panel, &ctx, vec![]);
+        let mut centers = vec![];
+        for shape in &shapes {
+            if let Shape::Text(t) = &shape.shape {
+                if ["−", "+", "× 1", "0", "Ajouter", "Effacer"].contains(&t.galley.text()) {
+                    centers.push((
+                        t.galley.text().to_owned(),
+                        t.visual_bounding_rect().center().y,
+                    ));
+                }
+            }
+        }
+        assert_eq!(centers.len(), 8, "stepper text count: {centers:?}");
+        let min = centers
+            .iter()
+            .map(|(_, y)| *y)
+            .fold(f32::INFINITY, f32::min);
+        let max = centers
+            .iter()
+            .map(|(_, y)| *y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(max - min <= 2., "misaligned controls: {centers:?}");
+    }
+    #[test]
+    fn two_classic_die_clicks_do_not_produce_ignored_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut panel = DicePanel::new(&dir.path().join("dice.sqlite")).unwrap();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, theme::Appearance::default());
+        draw(&mut panel, &ctx, vec![]);
+        click(&mut panel, &ctx, "d6");
+        click(&mut panel, &ctx, "d6");
+        assert_eq!(panel.formula, "2d6");
+    }
+    #[test]
+    fn pair_mode_warns_before_multiple_groups_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut panel = DicePanel::new(&dir.path().join("dice.sqlite")).unwrap();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, theme::Appearance::default());
+        panel.synchronize(Some("actor".into()));
+        panel.formula = "1d6+1d8".into();
+        panel.mode.success_mode = true;
+        let shapes = draw(&mut panel, &ctx, vec![]);
+        assert!(
+            shapes.iter().any(
+                |s| matches!(&s.shape,Shape::Text(t) if t.galley.text().contains("premier groupe"))
+            ),
+            "ignored dice warning missing"
+        );
     }
 }

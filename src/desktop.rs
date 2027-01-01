@@ -95,6 +95,13 @@ const SHARED: &str = match option_env!("NEXUS_SHARED_URL") {
     None => "",
 };
 const EXPIRED: &str = "Session terminée, relance /lier";
+fn shared_origin() -> String {
+    std::env::var("NEXUS_SHARED_URL")
+        .ok()
+        .and_then(|value| origin(&value).ok())
+        .or_else(|| origin(SHARED).ok())
+        .unwrap_or_default()
+}
 pub(crate) fn origin(raw: &str) -> Result<String> {
     let url = reqwest::Url::parse(raw).context("Adresse du service invalide")?;
     ensure!(
@@ -509,6 +516,7 @@ pub struct App {
     place: Option<Place>,
     scene_place: Option<Place>,
     target: Option<Character>,
+    profile_list_only: bool,
     note: PrivateEntry,
     tab: u8,
     section: u8,
@@ -532,6 +540,8 @@ pub struct App {
     calibration: Option<(OcrSubject, crate::calibration::Calibration)>,
     ocr_setup: Option<OcrSubject>,
     editor: Option<Editor>,
+    editor_error: Option<String>,
+    player_error: Option<String>,
     ocr_name: Option<String>,
     player_form: Option<PlayerForm>,
     quit_confirmation: Option<String>,
@@ -639,7 +649,7 @@ impl App {
         let mut this = Self {
             alpha,
             service_url: config.url.clone(),
-            shared: true,
+            shared: !shared_origin().is_empty(),
             expires: 0,
             oauth_pending: None,
             resume: None,
@@ -660,6 +670,7 @@ impl App {
             place: None,
             scene_place: None,
             target: None,
+            profile_list_only: false,
             note: PrivateEntry::default(),
             tab: 0,
             section: if alpha { 2 } else { 0 },
@@ -680,6 +691,8 @@ impl App {
             calibration: None,
             ocr_setup,
             editor: None,
+            editor_error: None,
+            player_error: None,
             ocr_name: None,
             player_form: None,
             quit_confirmation: None,
@@ -713,7 +726,7 @@ impl App {
             this.persist()?;
             match crate::oauth_client::load(&this.dir) {
                 Ok(Some(saved)) => {
-                    this.shared = !SHARED.is_empty() && saved.url == SHARED;
+                    this.shared = saved.url == shared_origin();
                     this.service_url = saved.url.clone();
                     this.resume = Some(saved);
                 }
@@ -1101,6 +1114,7 @@ impl App {
             if matches!(job, Job::Ocr(OcrSubject::Target)) {
                 self.expand_window(ctx);
             }
+            let editing_mutation = matches!(job, Job::Mutation) && self.editor.is_some();
             let result = result.and_then(|v| self.received(ctx, job, v).map_err(|e| e.to_string()));
             if let Err(e) = result {
                 if e == crate::oauth_client::REAUTH {
@@ -1112,6 +1126,9 @@ impl App {
                     } else {
                         self.disconnect(ctx);
                     }
+                }
+                if editing_mutation && self.editor.is_some() {
+                    self.editor_error = Some(e.clone());
                 }
                 self.status = e;
             }
@@ -1138,6 +1155,7 @@ impl App {
                     && c.id == id
                 {
                     self.target = Some(c);
+                    self.profile_list_only = false;
                     self.status = "Fiche actualisée".into();
                 }
             }
@@ -1190,6 +1208,7 @@ impl App {
             }
             Job::Mutation => {
                 self.editor = None;
+                self.editor_error = None;
                 self.refresh(ctx);
             }
             Job::Scene => {
@@ -1423,6 +1442,10 @@ impl App {
         if id == self.config.active {
             return Ok(true);
         }
+        if self.editor.is_some() {
+            self.status = "Termine ou abandonne l’édition avant de changer de personnage.".into();
+            return Ok(false);
+        }
         if !self.save_note() {
             return Ok(false);
         }
@@ -1568,25 +1591,38 @@ impl App {
         });
     }
 
+    fn community_connected(&self) -> bool {
+        self.client.demo.is_some() || !self.client.token.is_empty()
+    }
+
+    fn connection_prompt(&mut self, ui: &mut egui::Ui, message: &str) {
+        theme::card().show(ui, |ui| {
+            ui.label(RichText::new(message).color(theme::MUTED));
+            if ui
+                .button(RichText::new("Se connecter avec Discord").color(theme::TEAL))
+                .clicked()
+            {
+                self.settings = true;
+            }
+        });
+    }
+
     fn profile_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let tight = ui.available_height() < 360.;
+        let single = ui.available_width() < 740. || ui.available_height() < 360.;
+        let detail = single && self.target.is_some() && !self.profile_list_only;
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.heading("Personnages");
-                if !tight {
-                    ui.label(
-                        RichText::new("Annuaire de la communauté et regards personnels.")
-                            .size(12.)
-                            .color(theme::MUTED),
-                    );
+            if detail {
+                if ui.button("‹ Annuaire").clicked() {
+                    self.profile_list_only = true;
                 }
-            });
+            } else {
+                ui.heading("Personnages");
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add_enabled(
                         !self.busy,
-                        egui::Button::new(RichText::new("Lire la cible").color(theme::GOLD))
-                            .fill(theme::GOLD.gamma_multiply(0.10)),
+                        egui::Button::new(RichText::new("Lire la cible").color(theme::GOLD)),
                     )
                     .on_hover_text("Reconnaître le nom de la cible · Ctrl+Alt+F")
                     .clicked()
@@ -1595,31 +1631,58 @@ impl App {
                 }
             });
         });
-        ui.add_space(8.);
-        let height = (ui.available_height() - 8.).max(100.);
-        let width = if ui.available_width() < 820. {
-            190.
+        if !single {
+            ui.label(
+                RichText::new("Annuaire de la communauté et regards personnels.")
+                    .size(12.)
+                    .color(theme::MUTED),
+            );
+        }
+        let height = ui.available_height().max(0.);
+        let width = if single { ui.available_width() } else { 245. };
+        if single {
+            if detail {
+                self.profile_detail(ui, ctx, height);
+            } else {
+                self.profile_list(ui, width, height);
+            }
         } else {
-            245.
-        };
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| self.profile_list(ui, width, height),
-            );
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| self.profile_detail(ui, ctx, height),
-            );
-        });
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| self.profile_list(ui, width, height),
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| self.profile_detail(ui, ctx, height),
+                );
+            });
+        }
     }
 
     fn profile_list(&mut self, ui: &mut egui::Ui, width: f32, height: f32) {
         theme::card().inner_margin(12).show(ui, |ui| {
             ui.set_width(width - 26.);
-            theme::caption(ui, "ANNUAIRE");
+            ui.set_min_height((height - 26.).max(0.));
+            theme::caption(
+                ui,
+                if self.community_connected() {
+                    "ANNUAIRE"
+                } else {
+                    "CARNET PERSONNEL"
+                },
+            );
+            if !self.alpha
+                && !self.community_connected()
+                && (width >= 500. || self.target.is_some())
+                && ui
+                    .button(RichText::new("Se connecter avec Discord").color(theme::TEAL))
+                    .clicked()
+            {
+                self.settings = true;
+            }
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut self.query)
@@ -1668,15 +1731,7 @@ impl App {
             let mut count = 0;
             egui::ScrollArea::vertical()
                 .id_salt("people")
-                .max_height(
-                    (height
-                        - if self.client.token.is_empty() {
-                            148.
-                        } else {
-                            190.
-                        })
-                    .max(24.),
-                )
+                .max_height((ui.available_height() - 62.).max(20.))
                 .min_scrolled_height(24.)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -1744,7 +1799,16 @@ impl App {
                         }
                     }
                     if count == 0 {
-                        ui.label(RichText::new("Aucun personnage trouvé.").color(theme::MUTED));
+                        ui.label(
+                            RichText::new(if !self.query.trim().is_empty() {
+                                "Aucun personnage trouvé."
+                            } else if self.community_connected() {
+                                "Aucune fiche disponible."
+                            } else {
+                                "Aucune fiche privée. Crée une fiche pour ton carnet."
+                            })
+                            .color(theme::MUTED),
+                        );
                     }
                 });
             ui.separator();
@@ -1760,7 +1824,7 @@ impl App {
                         "Ma fiche communautaire"
                     };
                     if ui
-                        .add_enabled(!self.alpha, egui::Button::new(label))
+                        .add_enabled(self.community_connected(), egui::Button::new(label))
                         .clicked()
                     {
                         self.editor = Some(Editor::Character(Character {
@@ -1776,77 +1840,70 @@ impl App {
     }
 
     fn profile_detail(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, height: f32) {
-        theme::card().inner_margin(20).show(ui,|ui|{
-            ui.set_min_size(egui::vec2(ui.available_width(),(height-42.).max(130.)));
-            let Some(target)=self.target.clone() else{
-                egui::ScrollArea::vertical().id_salt("empty-profile").max_height((height-50.).max(60.)).auto_shrink([false,false]).show(ui,|ui|{
-                ui.add_space(if height<330.{8.}else{30.});
-                theme::avatar(ui,"R P",theme::GOLD,56.);
-                ui.add_space(12.);
-                ui.heading("Retrouve un personnage");
-                ui.label(RichText::new("Sélectionne une fiche dans l’annuaire ou lis le nom de ta cible en jeu.").color(theme::MUTED));
-                ui.add_space(12.);
-                if ui.button("Lire le nom de ma cible").clicked(){self.scan(ctx, OcrSubject::Target);}
-                ui.add_space(20.);
-                ui.separator();
-                theme::caption(ui,"TON POINT DE VUE RESTE PRIVÉ");
-                ui.label("Chaque personnage actif possède son propre carnet. Tu peux y décrire une personne, même sans fiche publique.");
-                if ui.link("Créer une fiche personnelle").clicked(){self.create_private();}
+        let full_width = ui.available_width();
+        theme::card().inner_margin(12).show(ui, |ui| {
+            ui.set_width((full_width-26.).max(0.));
+            ui.set_min_height((height-26.).max(0.));
+            let Some(target)=self.target.clone() else {
+                egui::ScrollArea::vertical().id_salt("empty-profile").max_height(ui.available_height()).show(ui,|ui|{
+                    ui.heading("Retrouve un personnage");
+                    if !self.alpha && !self.community_connected() {
+                        self.connection_prompt(ui, "Connecte-toi pour accéder aux fiches de la communauté. Ton carnet reste local.");
+                    }
+                    ui.label(RichText::new("Sélectionne une fiche ou lis le nom de ta cible en jeu.").color(theme::MUTED));
+                    if ui.button("Lire le nom de ma cible").clicked(){self.scan(ctx,OcrSubject::Target);}
+                    ui.separator();
+                    theme::caption(ui,"TON POINT DE VUE RESTE PRIVÉ");
+                    ui.label("Chaque personnage actif possède son propre carnet.");
+                    if ui.button("Créer une fiche personnelle").clicked(){self.create_private();}
                 });
                 return;
             };
-            let narrow=ui.available_width()<450.;
+            let narrow=ui.available_width()<450. || height<360.;
             ui.horizontal(|ui|{
-                theme::avatar(ui,&target.name,theme::GOLD,46.);
-                let name_width=(ui.available_width()-if narrow{96.}else{148.}).max(65.);
-                ui.allocate_ui_with_layout(egui::vec2(name_width,46.),egui::Layout::top_down(egui::Align::Min),|ui|{
-                    ui.add(egui::Label::new(RichText::new(&target.name).size(24.).strong()).truncate()).on_hover_text(&target.name);
-                    ui.add(egui::Label::new(RichText::new(&target.server).size(12.).color(theme::MUTED)).truncate());
+                theme::avatar(ui,&target.name,theme::GOLD,if narrow{32.}else{46.});
+                let name_width=(ui.available_width()-if narrow{86.}else{148.}).max(65.);
+                ui.allocate_ui_with_layout(egui::vec2(name_width,if narrow{32.}else{46.}),egui::Layout::top_down(egui::Align::Min),|ui|{
+                    ui.add(egui::Label::new(RichText::new(&target.name).size(if narrow{18.}else{24.}).strong()).truncate()).on_hover_text(&target.name);
+                    if !narrow {ui.add(egui::Label::new(RichText::new(&target.server).size(12.).color(theme::MUTED)).truncate()).on_hover_text(&target.server);}
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                    let label=if target.id.is_empty(){if narrow{"PRIVÉE"}else{"PERSONNELLE"}}else if narrow{"PUBLIQUE"}else{"COMMUNAUTAIRE"};
-                    theme::badge(ui,label,if target.id.is_empty(){theme::TEAL}else{theme::GOLD});
-                });
+                let label=if target.id.is_empty() {if narrow{"PRIVÉE"}else{"PERSONNELLE"}}else if narrow{"PUBLIQUE"}else{"COMMUNAUTAIRE"};
+                theme::badge(ui,label,if target.id.is_empty(){theme::TEAL}else{theme::GOLD});
             });
-            ui.add_space(8.);
             ui.horizontal_wrapped(|ui|{
-                for (section,label) in [(0,if narrow{"RP"}else{"RP observable"}),(1,"Hors RP"),(2,if narrow{"Carnet privé"}else{"Mon carnet privé"})]{
-                    let selected=self.section==section;
-                    let available = !self.alpha || section == 2;
-                    let label = if available { label.to_owned() } else { format!("{label} · Soon") };
-                    if ui.add_enabled(available, egui::Button::new(RichText::new(label).color(if selected{theme::TEAL}else{theme::MUTED})).fill(if selected{theme::TEAL.gamma_multiply(0.1)}else{Color32::TRANSPARENT})).clicked(){self.section=section;}
+                for (section,label) in [(0,if narrow{"RP"}else{"RP observable"}),(1,"Hors RP"),(2,if narrow{"Carnet privé"}else{"Mon carnet privé"})] {
+                    let available=!self.alpha||section==2;
+                    if ui.add_enabled(available,egui::Button::new(label).selected(self.section==section)).on_disabled_hover_text("Fonction communautaire indisponible en local").clicked(){self.section=section;}
+                }
+                if self.section==2{
+                    if ui.add_enabled(self.dirty&&!self.config.active.is_empty(),egui::Button::new(RichText::new("Enregistrer mon carnet").color(theme::TEAL))).clicked(){self.save_note();}
+                } else if target.owner==self.config.user.id&&!target.id.is_empty()&&self.community_connected()&&ui.button("Modifier ma fiche publique").clicked(){
+                    self.editor=Some(Editor::Character(target.clone()));
                 }
             });
             ui.separator();
-            let has_actions=self.section==2||(target.owner==self.config.user.id&&!target.id.is_empty());
-            let body_height=(ui.available_height()-if has_actions{60.}else{12.}).max(12.);
-            egui::ScrollArea::vertical().id_salt("detail").max_height(body_height).min_scrolled_height(12.).auto_shrink([false,false]).show(ui,|ui|{
+            egui::ScrollArea::vertical().id_salt(("detail", &target.server, &target.name)).max_height(ui.available_height().max(0.)).min_scrolled_height(0.).auto_shrink([false,false]).show(ui,|ui|{
                 if self.section==2{
-                    theme::caption(ui,"MON PERSONNAGE SAIT OU CROIT SAVOIR…");
-                    ui.label(RichText::new("Ces informations restent sur ce PC et ne sont jamais publiées.").size(12.).color(theme::MUTED));
+                    if !narrow {
+                        theme::caption(ui,"MON PERSONNAGE SAIT OU CROIT SAVOIR…");
+                        ui.label(RichText::new("Ces informations restent sur ce PC et ne sont jamais publiées.").size(12.).color(theme::MUTED));
+                    }
                     ui.add_enabled_ui(!self.config.active.is_empty(),|ui|{
                         ui.label("Description personnelle");
-                        self.dirty|=ui.add(egui::TextEdit::multiline(&mut self.note.description).hint_text("Son apparence, sa voix, ce que j’ai remarqué…").desired_rows(3).desired_width(f32::INFINITY)).changed();
+                        self.dirty|=ui.add(egui::TextEdit::multiline(&mut self.note.description).hint_text("Son apparence, sa voix…").desired_rows(if narrow{2}else{3}).desired_width(f32::INFINITY)).changed();
                         ui.label("Notes de rencontre");
-                        self.dirty|=ui.add(egui::TextEdit::multiline(&mut self.note.notes).hint_text("Ce que j’ai appris au fil des scènes…").desired_rows(5).desired_width(f32::INFINITY)).changed();
+                        self.dirty|=ui.add(egui::TextEdit::multiline(&mut self.note.notes).hint_text("Ce que j’ai appris…").desired_rows(if narrow{3}else{5}).desired_width(f32::INFINITY)).changed();
                     });
                     if self.config.active.is_empty(){ui.label("Choisis ton personnage actif pour écrire dans son carnet.");}
-                }else{
+                } else {
                     theme::caption(ui,if self.section==0{"CE QUI EST OBSERVABLE EN RP"}else{"INFORMATIONS HORS PERSONNAGE"});
-                    ui.add_space(4.);
                     let content=if self.section==0{&target.rp}else{&target.hrp};
-                    if content.is_empty(){ui.label(RichText::new("Aucune information publique pour le moment.").color(theme::MUTED));if ui.link("Prendre mes propres notes").clicked(){self.section=2;}}
-                    else{ui.label(content);}
+                    if content.is_empty(){
+                        ui.label(RichText::new("Aucune information publique pour le moment.").color(theme::MUTED));
+                        if ui.link("Prendre mes propres notes").clicked(){self.section=2;}
+                    }else{ui.label(content);}
                 }
             });
-            if has_actions{ui.separator();
-            ui.horizontal_wrapped(|ui|{
-                if self.section==2{
-                    if ui.add_enabled(self.dirty&&!self.config.active.is_empty(),egui::Button::new(RichText::new("Enregistrer mon carnet").color(theme::TEAL))).clicked(){self.save_note();}
-                    if !self.dirty&&!narrow{ui.label(RichText::new("Carnet local").size(11.).color(theme::MUTED));}
-                }
-                if target.owner==self.config.user.id&&!target.id.is_empty()&&ui.button("Modifier ma fiche publique").clicked(){self.editor=Some(Editor::Character(target));}
-            });}
         });
     }
 
@@ -1885,6 +1942,127 @@ impl App {
         }
     }
     fn scenes_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if !self.community_connected() {
+            ui.heading("Scènes RP");
+            self.connection_prompt(
+                ui,
+                "Connecte-toi pour consulter et rejoindre les scènes de la communauté.",
+            );
+            return;
+        }
+        if self.scene.is_some() {
+            if ui.button("‹ Retour aux scènes").clicked() {
+                self.scene = None;
+                self.scene_place = None;
+                return;
+            }
+            if let Some(s) = self.scene.clone() {
+                ui.add_space(8.);
+                theme::card().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let width = (ui.available_width() - 105.).max(90.);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width, 30.),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(&s.title).size(23.).strong())
+                                        .truncate(),
+                                )
+                                .on_hover_text(&s.title);
+                            },
+                        );
+                        theme::badge(
+                            ui,
+                            if s.private { "PRIVÉE" } else { "PUBLIQUE" },
+                            theme::TEAL,
+                        );
+                    });
+                    if !s.description.is_empty() {
+                        ui.label(&s.description);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(
+                                !self.config.active.is_empty()
+                                    && !self.is_local_active()
+                                    && !self.busy,
+                                egui::Button::new(
+                                    RichText::new("Rejoindre / renouveler · 4 h")
+                                        .color(theme::TEAL),
+                                ),
+                            )
+                            .on_disabled_hover_text(
+                                "Choisis un personnage communautaire pour rejoindre une scène.",
+                            )
+                            .clicked()
+                        {
+                            self.mutate(
+                                ctx,
+                                "POST",
+                                format!("/scenes/{}/join", s.id),
+                                json!({"character_id":self.config.active}),
+                            );
+                            self.scene = None;
+                        }
+                        if s.participants.iter().any(|p| p.id == self.config.active)
+                            && ui.button("Quitter la scène").clicked()
+                        {
+                            self.mutate(
+                                ctx,
+                                "POST",
+                                "/presence/leave".into(),
+                                json!({"character_id":self.config.active}),
+                            );
+                            self.scene = None;
+                        }
+                        if s.owner == self.config.user.id
+                            && ui.button("Inviter un membre").clicked()
+                        {
+                            self.editor = Some(Editor::Invite(s.id.clone(), String::new()));
+                        }
+                    });
+                    ui.add_space(6.);
+                    theme::caption(ui, "PARTICIPANTS DÉCLARÉS");
+                    ui.horizontal_wrapped(|ui| {
+                        for character in &s.participants {
+                            if ui.button(&character.name).clicked() {
+                                let public = self
+                                    .config
+                                    .characters
+                                    .iter()
+                                    .find(|p| p.id == character.id)
+                                    .cloned()
+                                    .unwrap_or(character.clone());
+                                self.open_public(ctx, public);
+                                self.tab = 0;
+                            }
+                        }
+                    });
+                    if s.participants.is_empty() {
+                        ui.label(
+                            RichText::new("Personne n’a encore déclaré sa présence.")
+                                .color(theme::MUTED),
+                        );
+                    }
+                    if let Some(p) = self
+                        .scene_place
+                        .as_ref()
+                        .filter(|p| Some(&p.id) == s.place_id.as_ref())
+                    {
+                        ui.separator();
+                        theme::caption(ui, "LE LIEU DE LA SCÈNE");
+                        ui.label(RichText::new(&p.name).size(19.).color(theme::GOLD));
+                        ui.label(&p.description);
+                        ui.add_space(8.);
+                        theme::caption(ui, "MENU & INFORMATIONS RP");
+                        ui.label(&p.menu);
+                    }
+                });
+            }
+            return;
+        }
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 175.).max(150.);
             ui.allocate_ui_with_layout(
@@ -2005,172 +2183,91 @@ impl App {
                 }
             }
         }
-        if let Some(s) = self.scene.clone() {
-            ui.add_space(8.);
-            theme::card().show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let width = (ui.available_width() - 105.).max(90.);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(width, 30.),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(&s.title).size(23.).strong())
-                                    .truncate(),
-                            )
-                            .on_hover_text(&s.title);
-                        },
-                    );
-                    theme::badge(
-                        ui,
-                        if s.private { "PRIVÉE" } else { "PUBLIQUE" },
-                        theme::TEAL,
-                    );
-                });
-                if !s.description.is_empty() {
-                    ui.label(&s.description);
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(
-                            !self.config.active.is_empty() && !self.is_local_active() && !self.busy,
-                            egui::Button::new(
-                                RichText::new("Rejoindre / renouveler · 4 h").color(theme::TEAL),
-                            ),
-                        )
-                        .on_disabled_hover_text(
-                            "Choisis un personnage communautaire pour rejoindre une scène.",
-                        )
-                        .clicked()
-                    {
-                        self.mutate(
-                            ctx,
-                            "POST",
-                            format!("/scenes/{}/join", s.id),
-                            json!({"character_id":self.config.active}),
-                        );
-                        self.scene = None;
-                    }
-                    if s.participants.iter().any(|p| p.id == self.config.active)
-                        && ui.button("Quitter la scène").clicked()
-                    {
-                        self.mutate(
-                            ctx,
-                            "POST",
-                            "/presence/leave".into(),
-                            json!({"character_id":self.config.active}),
-                        );
-                        self.scene = None;
-                    }
-                    if s.owner == self.config.user.id && ui.button("Inviter un membre").clicked() {
-                        self.editor = Some(Editor::Invite(s.id.clone(), String::new()));
-                    }
-                });
-                ui.add_space(6.);
-                theme::caption(ui, "PARTICIPANTS DÉCLARÉS");
-                ui.horizontal_wrapped(|ui| {
-                    for character in &s.participants {
-                        if ui.button(&character.name).clicked() {
-                            let public = self
-                                .config
-                                .characters
-                                .iter()
-                                .find(|p| p.id == character.id)
-                                .cloned()
-                                .unwrap_or(character.clone());
-                            self.open_public(ctx, public);
-                            self.tab = 0;
-                        }
-                    }
-                });
-                if s.participants.is_empty() {
-                    ui.label(
-                        RichText::new("Personne n’a encore déclaré sa présence.")
-                            .color(theme::MUTED),
-                    );
-                }
-                if let Some(p) = self
-                    .scene_place
-                    .as_ref()
-                    .filter(|p| Some(&p.id) == s.place_id.as_ref())
-                {
-                    ui.separator();
-                    theme::caption(ui, "LE LIEU DE LA SCÈNE");
-                    ui.label(RichText::new(&p.name).size(19.).color(theme::GOLD));
-                    ui.label(&p.description);
-                    ui.add_space(8.);
-                    theme::caption(ui, "MENU & INFORMATIONS RP");
-                    ui.label(&p.menu);
-                }
-            });
-        }
     }
 
     fn places_ui(&mut self, ui: &mut egui::Ui) {
+        if !self.community_connected() {
+            ui.heading("Lieux & menus");
+            self.connection_prompt(ui, "Connecte-toi pour accéder au catalogue des lieux.");
+            return;
+        }
+        if let Some(detail) = self.place.clone() {
+            if ui.button("‹ Retour aux lieux").clicked() {
+                self.place = None;
+                return;
+            }
+            theme::card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.heading(&detail.name);
+                ui.label(&detail.description);
+                ui.separator();
+                theme::caption(ui, "MENU & INFORMATIONS RP");
+                ui.label(&detail.menu);
+                if detail.can_edit && ui.button("Modifier le lieu et sa carte").clicked() {
+                    self.editor = Some(Editor::Place(detail));
+                }
+            });
+            return;
+        }
         ui.horizontal(|ui| {
-            let width = (ui.available_width() - if self.config.user.moderator { 170. } else { 0. })
-                .max(150.);
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, 48.),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.heading("Lieux & menus");
-                    ui.label(
-                        RichText::new("Les adresses et les cartes de la communauté.")
-                            .size(12.)
-                            .color(theme::MUTED),
-                    );
-                },
-            );
+            ui.heading("Lieux & menus");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.config.user.moderator && ui.button("+ Créer un lieu").clicked() {
                     self.editor = Some(Editor::Place(Place::default()));
                 }
             });
         });
-        ui.add_space(8.);
+        ui.label(
+            RichText::new("Les adresses et les cartes de la communauté.")
+                .size(12.)
+                .color(theme::MUTED),
+        );
         self.list_controls(ui, Listing::Places);
         if self.places.is_empty() {
             theme::card().show(ui, |ui| {
                 ui.label("L’annuaire des lieux est encore vide.");
-                ui.weak("La modération peut créer un lieu et désigner ses responsables.");
             });
         }
         for p in self.places.clone() {
-            theme::card().show(ui, |ui| {
+            let mut open = false;
+            let row = theme::card().inner_margin(14).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    let active = self.place.as_ref().is_some_and(|open| open.id == p.id);
-                    if ui
-                        .add_enabled(
-                            !self.busy,
-                            egui::Button::new(if active { "Fermer" } else { "Ouvrir" }),
-                        )
-                        .clicked()
-                    {
-                        self.place = None;
-                        if !active {
-                            let c = self.client.clone();
-                            let id = p.id.clone();
-                            self.work(ui.ctx(), Job::Place, move || {
-                                c.call("GET", &format!("/places/{id}"), Value::Null)
-                            });
-                        }
-                    }
-                    ui.label(RichText::new(&p.name).size(18.).color(theme::GOLD));
+                    theme::avatar(ui, &p.name, theme::GOLD, 38.);
+                    let width = (ui.available_width() - 110.).max(90.);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, 38.),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(&p.name).size(16.).strong())
+                                    .truncate(),
+                            )
+                            .on_hover_text(&p.name);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("Lieu · menu RP")
+                                        .size(12.)
+                                        .color(theme::MUTED),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        open = ui
+                            .add_enabled(!self.busy, egui::Button::new("Ouvrir"))
+                            .clicked();
+                    });
                 });
-                if let Some(detail) = self.place.as_ref().filter(|item| item.id == p.id) {
-                    ui.add_space(6.);
-                    ui.label(&detail.description);
-                    ui.add_space(12.);
-                    theme::caption(ui, "MENU & INFORMATIONS RP");
-                    ui.label(&detail.menu);
-                    if detail.can_edit && ui.button("Modifier le lieu et sa carte").clicked() {
-                        self.editor = Some(Editor::Place(detail.clone()));
-                    }
-                }
             });
+            if !self.busy && (row.response.interact(egui::Sense::click()).clicked() || open) {
+                let c = self.client.clone();
+                let id = p.id.clone();
+                self.work(ui.ctx(), Job::Place, move || {
+                    c.call("GET", &format!("/places/{id}"), Value::Null)
+                });
+            }
         }
     }
 
@@ -2180,19 +2277,162 @@ impl App {
         };
         let mut open = true;
         let mut save = false;
-        egui::Window::new("Édition").open(&mut open).default_width(530.).resizable(true).show(ctx,|ui|{
-            egui::ScrollArea::vertical().max_height(530.).show(ui,|ui|{
-                match &mut editor {
-                    Editor::Character(c)=>{ui.label("Ma fiche publique · identité fixe après création");ui.add_enabled(c.id.is_empty(),egui::TextEdit::singleline(&mut c.name).hint_text("Nom exact en jeu"));ui.add_enabled(c.id.is_empty(),egui::TextEdit::singleline(&mut c.server).hint_text("Serveur"));ui.label("RP observable");ui.add(egui::TextEdit::multiline(&mut c.rp).desired_rows(5).desired_width(f32::INFINITY));ui.label("Hors RP");ui.add(egui::TextEdit::multiline(&mut c.hrp).desired_rows(5).desired_width(f32::INFINITY));},
-                    Editor::Private(e)=>{ui.label("Fiche strictement locale, propre à mon personnage actif");ui.add(egui::TextEdit::singleline(&mut e.name).hint_text("Nom exact en jeu"));ui.add(egui::TextEdit::singleline(&mut e.server).hint_text("Serveur"));ui.label("Description personnelle");ui.add(egui::TextEdit::multiline(&mut e.description).desired_rows(5));ui.label("Notes");ui.add(egui::TextEdit::multiline(&mut e.notes).desired_rows(5));},
-                    Editor::Place(p)=>{ui.add(egui::TextEdit::singleline(&mut p.name).hint_text("Nom du lieu"));ui.label("Description RP");ui.add(egui::TextEdit::multiline(&mut p.description).desired_rows(5));ui.label("Menu et informations");ui.add(egui::TextEdit::multiline(&mut p.menu).desired_rows(6));},
-                    Editor::Scene(s)=>{ui.add(egui::TextEdit::singleline(&mut s.title).hint_text("Titre de la scène"));ui.checkbox(&mut s.private,"Privée · accès sur invitation");ui.label("Description");ui.text_edit_multiline(&mut s.description);self.list_controls(ui,Listing::Places);egui::ComboBox::from_id_salt("scene-place").selected_text(self.places.iter().find(|p|Some(&p.id)==s.place_id.as_ref()).map(|p|p.name.as_str()).unwrap_or(if s.place_id.is_some(){"Lieu sélectionné sur une autre page"}else{"Aucun lieu"})).show_ui(ui,|ui|{ui.selectable_value(&mut s.place_id,None,"Aucun lieu");for p in &self.places{ui.selectable_value(&mut s.place_id,Some(p.id.clone()),&p.name);}});},
-                    Editor::Invite(_,uid)=>{ui.label("Identifiant Discord du membre (il doit avoir déjà utilisé le bot)");ui.text_edit_singleline(uid);}
+        let title = match &editor {
+            Editor::Character(_) => "Fiche publique",
+            Editor::Private(_) => "Créer une fiche privée",
+            Editor::Place(_) => "Lieu & menu RP",
+            Editor::Scene(_) => "Créer une scène",
+            Editor::Invite(_, _) => "Inviter un membre",
+        };
+        egui::Modal::new(egui::Id::new("editor-dialog")).show(ctx, |ui| {
+            ui.set_width((ctx.screen_rect().width() - 80.).clamp(280., 500.));
+            ui.heading(title);
+            if let Editor::Private(e) = &editor {
+                let actor = if e.observer == self.observer() {
+                    self.active_character()
+                        .map(|c| c.name.as_str())
+                        .unwrap_or("Personnage local")
+                } else {
+                    "Personnage d’origine"
+                };
+                ui.label(RichText::new(format!("Carnet privé · {actor}")).color(theme::TEAL));
+            }
+            if let Some(error) = &self.editor_error {
+                ui.colored_label(Color32::LIGHT_RED, error);
+            }
+            ui.horizontal_wrapped(|ui| {
+                save = ui
+                    .add_enabled(!self.busy, egui::Button::new("Enregistrer"))
+                    .clicked();
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Abandonner"))
+                    .clicked()
+                {
+                    open = false;
                 }
-                save=ui.add_enabled(!self.busy,egui::Button::new("Enregistrer")).clicked();
+                if self.busy {
+                    ui.spinner();
+                }
             });
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .max_height((ctx.screen_rect().height() - 190.).max(100.))
+                .show(ui, |ui| match &mut editor {
+                    Editor::Character(c) => {
+                        ui.label("Nom exact en jeu");
+                        ui.add_enabled(
+                            c.id.is_empty(),
+                            egui::TextEdit::singleline(&mut c.name).desired_width(f32::INFINITY),
+                        );
+                        ui.label("Serveur SWTOR");
+                        ui.add_enabled(
+                            c.id.is_empty(),
+                            egui::TextEdit::singleline(&mut c.server).desired_width(f32::INFINITY),
+                        );
+                        ui.label("RP observable");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut c.rp)
+                                .desired_rows(5)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.label("Hors RP");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut c.hrp)
+                                .desired_rows(5)
+                                .desired_width(f32::INFINITY),
+                        );
+                    }
+                    Editor::Private(e) => {
+                        ui.label("Nom exact en jeu");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut e.name).desired_width(f32::INFINITY),
+                        );
+                        ui.label("Serveur SWTOR");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut e.server).desired_width(f32::INFINITY),
+                        );
+                        ui.label("Description personnelle");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut e.description)
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.label("Notes");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut e.notes)
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY),
+                        );
+                    }
+                    Editor::Place(p) => {
+                        ui.label("Nom du lieu");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut p.name).desired_width(f32::INFINITY),
+                        );
+                        ui.label("Description RP");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut p.description)
+                                .desired_rows(5)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.label("Menu et informations");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut p.menu)
+                                .desired_rows(5)
+                                .desired_width(f32::INFINITY),
+                        );
+                    }
+                    Editor::Scene(s) => {
+                        ui.label("Titre de la scène");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut s.title).desired_width(f32::INFINITY),
+                        );
+                        ui.checkbox(&mut s.private, "Privée · accès sur invitation");
+                        ui.label("Description");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut s.description)
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY),
+                        );
+                        self.list_controls(ui, Listing::Places);
+                        egui::ComboBox::from_id_salt("scene-place")
+                            .truncate()
+                            .selected_text(
+                                self.places
+                                    .iter()
+                                    .find(|p| Some(&p.id) == s.place_id.as_ref())
+                                    .map(|p| p.name.as_str())
+                                    .unwrap_or(if s.place_id.is_some() {
+                                        "Lieu sélectionné sur une autre page"
+                                    } else {
+                                        "Aucun lieu"
+                                    }),
+                            )
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut s.place_id, None, "Aucun lieu");
+                                for p in &self.places {
+                                    ui.selectable_value(
+                                        &mut s.place_id,
+                                        Some(p.id.clone()),
+                                        &p.name,
+                                    );
+                                }
+                            });
+                    }
+                    Editor::Invite(_, uid) => {
+                        ui.label(
+                            "Identifiant Discord du membre (il doit avoir déjà utilisé le bot)",
+                        );
+                        ui.add(egui::TextEdit::singleline(uid).desired_width(f32::INFINITY));
+                    }
+                });
         });
+        if !open {
+            self.editor_error = None;
+            return;
+        }
         if save {
+            self.editor_error = None;
             if !matches!(editor, Editor::Private(_)) {
                 self.editor = Some(editor.clone());
             }
@@ -2235,19 +2475,29 @@ impl App {
                             self.book.save(&e)
                         }) {
                             Ok(()) => {
-                                self.select(Character {
-                                    name: e.name,
-                                    server: e.server,
-                                    ..Default::default()
-                                });
-                                self.section = 2;
-                                self.status = "Fiche privée créée localement.".into();
+                                if e.observer == self.observer() {
+                                    self.select(Character {
+                                        name: e.name,
+                                        server: e.server,
+                                        ..Default::default()
+                                    });
+                                    self.section = 2;
+                                    self.status = "Fiche privée créée localement.".into();
+                                } else {
+                                    self.status =
+                                        "Fiche enregistrée dans le carnet du personnage d’origine."
+                                            .into();
+                                }
                             }
                             Err(err) => {
+                                self.editor_error = Some(err.to_string());
                                 self.status = err.to_string();
                                 self.editor = Some(Editor::Private(e));
                             }
                         }
+                    } else {
+                        self.editor_error = Some(self.status.clone());
+                        self.editor = Some(Editor::Private(e));
                     }
                 }
             }
@@ -2268,16 +2518,16 @@ impl App {
                     ui.strong(format!("{} · {}",self.config.community,self.client.url));
                     if ui.button("Déconnexion").clicked(){self.explicit_logout(ctx);}
                 }
-                ui.radio_value(&mut self.shared,true,"Nexus partagé");
+                let shared=shared_origin();
+                if ui.add_enabled(!shared.is_empty(),egui::RadioButton::new(self.shared,"Nexus partagé")).on_disabled_hover_text("Adresse du service partagé non configurée dans cette installation.").clicked(){self.shared=true;}
                 ui.radio_value(&mut self.shared,false,"Serveur personnalisé");
-                if self.shared{
-                    if SHARED.is_empty(){ui.label("Le service partagé reste à configurer.");}
-                    else{ui.label(SHARED);}
-                }else{
+                if self.shared && !shared.is_empty(){ui.label(&shared);}
+                else{
+                    self.shared=false;
                     ui.label("Adresse HTTPS (HTTP sur boucle locale uniquement)");
                     ui.text_edit_singleline(&mut self.service_url);
                 }
-                let url=if self.shared{SHARED}else{self.service_url.trim()}.to_owned();
+                let url=if self.shared{shared}else{self.service_url.trim().to_owned()};
                 if self.oauth_pending.is_some() {
                     let guilds=self.oauth_pending.as_ref().map(|p|p.guilds.clone()).unwrap_or_default();
                     if guilds.is_empty(){ui.label("Autorise Nexus dans ton navigateur.");if let Some(p)=&self.oauth_pending {if ui.button("Rouvrir Discord").clicked(){ctx.open_url(egui::OpenUrl::new_tab(p.browser.clone()));}}}
@@ -2331,8 +2581,9 @@ impl App {
             ui.weak("Fenêtré sans bordure recommandé. Réajuste le cadre après un changement d’interface.");
             ui.separator();
             ui.small(format!("Données locales : {}",self.dir.display()));
-            if !self.alpha {
-                ui.small("Prototype : jeton local en clair (24 h), carnet non chiffré. Aucun relevé de performance validé pour le moment.");
+            ui.small("Carnet local non chiffré.");
+            if !self.alpha && self.client.demo.is_none() {
+                ui.small("OAuth : session renouvelable. /lier : code de secours, connexion temporaire de 24 h.");
             }
         });
         if !open {
@@ -2657,6 +2908,14 @@ impl App {
                             "DÉMO"
                         };
                         theme::badge(ui, mode, theme::TEAL);
+                    } else if self.community_connected() {
+                        ui.label(RichText::new("Connecté").color(theme::TEAL))
+                            .on_hover_text(format!(
+                                "{} · {}",
+                                self.config.community, self.client.url
+                            ));
+                    } else {
+                        ui.label(RichText::new("Discord non connecté").color(theme::GOLD));
                     }
                     ui.available_rect_before_wrap().right()
                 })
@@ -2670,15 +2929,14 @@ impl App {
     }
 
     fn navigation(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             let previous = self.config.active.clone();
             let mut selected = previous.clone();
-            if !self.client.token.is_empty() {
-                ui.small(format!("{} · {}", self.config.community, self.client.url));
-            }
+            let narrow = ui.available_width() < 800.;
             theme::caption(ui, "JE JOUE");
             egui::ComboBox::from_id_salt("active")
-                .width(if self.compact { 150. } else { 210. })
+                .width(if self.compact || narrow { 145. } else { 210. })
+                .truncate()
                 .selected_text(
                     self.active_character()
                         .map(|c| c.name.as_str())
@@ -2692,13 +2950,27 @@ impl App {
                             format!("{} · {}", c.name, c.server),
                         );
                     }
-                });
+                })
+                .response
+                .on_hover_text(
+                    self.active_character()
+                        .map(|c| format!("{} · {}", c.name, c.server))
+                        .unwrap_or_default(),
+                );
             if selected != previous {
                 if let Err(e) = self.activate(selected) {
                     self.status = e.to_string();
                 }
             }
-            if ui.button("Mon personnage…").clicked() && self.player_form.is_none() {
+            if ui
+                .button(if narrow {
+                    "Mon perso…"
+                } else {
+                    "Mon personnage…"
+                })
+                .clicked()
+                && self.player_form.is_none()
+            {
                 self.player_form = Some(PlayerForm {
                     server: self
                         .active_character()
@@ -2758,23 +3030,18 @@ impl App {
                         ui.close_menu();
                     }
                 });
-                let refresh_label = if self.alpha {
-                    "Actualiser · Soon"
-                } else {
-                    "Actualiser"
-                };
-                if ui
-                    .add_enabled(
-                        !self.alpha && !self.busy,
-                        egui::Button::new(refresh_label).frame(false),
-                    )
-                    .clicked()
+                let refresh_label = "Actualiser";
+                if self.community_connected()
+                    && ui
+                        .add_enabled(!self.busy, egui::Button::new(refresh_label).frame(false))
+                        .clicked()
                 {
                     self.refresh(ctx);
                 }
             });
         });
         ui.add_space(4.);
+        let narrow_tabs = ui.available_width() < 700.;
         ui.horizontal_wrapped(|ui| {
             for (tab, label) in [
                 (0, "Personnages"),
@@ -2785,10 +3052,10 @@ impl App {
             ] {
                 let active = self.tab == tab;
                 let available = !self.alpha || !matches!(tab, 1 | 2);
-                let label = if available {
-                    label.to_owned()
+                let label = if narrow_tabs && tab == EVENT_NOTES_TAB {
+                    "Notes"
                 } else {
-                    format!("{label} · Soon")
+                    label
                 };
                 let button = egui::Button::new(RichText::new(label).color(if active {
                     theme::GOLD
@@ -2808,7 +3075,11 @@ impl App {
                         Color32::TRANSPARENT
                     },
                 ));
-                if ui.add_enabled(available, button).clicked() {
+                if ui
+                    .add_enabled(available, button)
+                    .on_disabled_hover_text("Disponible en mode communautaire")
+                    .clicked()
+                {
                     self.tab = tab;
                 }
             }
@@ -2827,6 +3098,9 @@ impl App {
                         .max_rect(inner)
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
+                if self.editor.is_some() || self.player_form.is_some() {
+                    header.disable();
+                }
                 self.titlebar(&mut header, ctx);
                 header.add_space(6.);
                 self.navigation(&mut header, ctx);
@@ -2850,6 +3124,9 @@ impl App {
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
                 pane.set_clip_rect(pane_rect.intersect(ui.clip_rect()));
+                if self.editor.is_some() || self.player_form.is_some() {
+                    pane.disable();
+                }
                 match self.tab {
                     0 => self.profile_ui(&mut pane, ctx),
                     1 => {
@@ -2886,26 +3163,36 @@ impl App {
                     footer.painter().circle_filled(r.center(), 3., theme::TEAL);
                 }
                 let show_shortcuts = !self.compact && inner.width() > 800.;
-                let shortcut_width = if show_shortcuts { 270. } else { 0. };
-                footer.allocate_ui_with_layout(
-                    egui::vec2((footer.available_width() - shortcut_width).max(60.), 18.),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.add(
+                if show_shortcuts {
+                    footer.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("Ctrl+Alt+F cible  /  Ctrl+Alt+O interface")
+                                .size(10.)
+                                .color(theme::MUTED),
+                        );
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), 18.),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&self.status).size(11.).color(theme::MUTED),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&self.status);
+                            },
+                        );
+                    });
+                } else {
+                    footer
+                        .add(
                             egui::Label::new(
                                 RichText::new(&self.status).size(11.).color(theme::MUTED),
                             )
                             .truncate(),
                         )
                         .on_hover_text(&self.status);
-                    },
-                );
-                if show_shortcuts {
-                    footer.label(
-                        RichText::new("Ctrl+Alt+F  cible   /   Ctrl+Alt+O  interface")
-                            .size(10.)
-                            .color(theme::MUTED),
-                    );
                 }
                 drop(footer);
                 let corner = shell.right_bottom() - egui::vec2(7., 7.);
@@ -3225,51 +3512,77 @@ impl App {
         let mut scan = false;
         let mut calibrate = false;
         let mut submit = false;
-        egui::Window::new("Mon personnage")
-            .open(&mut open)
-            .collapsible(false)
-            .default_width(390.)
-            .show(ctx, |ui| {
-                ui.add_enabled_ui(!self.busy, |ui| {
-                    ui.label("Nom exact en jeu");
-                    ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(f32::INFINITY));
-                    ui.label("Serveur SWTOR");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut form.server).desired_width(f32::INFINITY),
+        egui::Modal::new(egui::Id::new("actor-dialog")).show(ctx, |ui| {
+            ui.set_width((ctx.screen_rect().width() - 80.).clamp(280., 420.));
+            ui.heading("Mon personnage");
+            ui.add_enabled_ui(!self.busy, |ui| {
+                ui.label("Nom exact en jeu");
+                if ui
+                    .add(egui::TextEdit::singleline(&mut form.name).desired_width(f32::INFINITY))
+                    .changed()
+                {
+                    self.player_error = None;
+                }
+                ui.small(format!("{} / 80", form.name.chars().count()));
+                ui.label("Serveur SWTOR");
+                if ui
+                    .add(egui::TextEdit::singleline(&mut form.server).desired_width(f32::INFINITY))
+                    .changed()
+                {
+                    self.player_error = None;
+                }
+                if let Some(error) = &self.player_error {
+                    ui.colored_label(Color32::LIGHT_RED, error);
+                }
+                let bad = form.name.chars().count() > 80 || form.server.chars().count() > 80;
+                if bad {
+                    ui.colored_label(
+                        Color32::LIGHT_RED,
+                        "Nom et serveur : 80 caractères maximum.",
                     );
-                    if self.hotkeys.available() {
-                        ui.horizontal_wrapped(|ui| {
-                            scan = ui.button("Lire mon nom en jeu").clicked();
-                            if self.config.player_rect.is_some() {
-                                calibrate = ui.button("Régler la zone OCR").clicked();
-                            }
-                        });
-                        if self.config.player_rect.is_none() {
-                            ui.small(
-                                "À la première lecture, place le cadre sur ton nom dans SWTOR.",
-                            );
+                }
+                if self.hotkeys.available() {
+                    ui.horizontal_wrapped(|ui| {
+                        scan = ui.button("Lire mon nom en jeu").clicked();
+                        if self.config.player_rect.is_some() {
+                            calibrate = ui.button("Régler la zone OCR").clicked();
                         }
-                    }
-                    ui.weak("Un nouveau personnage est enregistré sur ce PC.");
+                    });
+                }
+                ui.label(
+                    RichText::new("Un nouveau personnage est enregistré sur ce PC.")
+                        .size(12.)
+                        .color(theme::MUTED),
+                );
+                ui.horizontal_wrapped(|ui| {
                     submit = ui
                         .add_enabled(
-                            !form.name.trim().is_empty() && !form.server.trim().is_empty(),
+                            !bad && !form.name.trim().is_empty() && !form.server.trim().is_empty(),
                             egui::Button::new("Jouer ce personnage"),
                         )
                         .clicked();
+                    if ui.button("Annuler").clicked() {
+                        open = false;
+                    }
                 });
             });
+        });
         if !open {
+            self.player_error = None;
             return;
         }
         if submit {
             match self.add_or_activate_player(&form) {
                 Ok(true) => {
+                    self.player_error = None;
                     self.status = format!("Tu joues {} · {}", form.name.trim(), form.server.trim());
                     return;
                 }
                 Ok(false) => {}
-                Err(error) => self.status = error.to_string(),
+                Err(error) => {
+                    self.player_error = Some(error.to_string());
+                    self.status = error.to_string();
+                }
             }
         }
         self.player_form = Some(form);
@@ -3345,6 +3658,8 @@ impl eframe::App for App {
         for event in self.hotkeys.poll() {
             match event.action {
                 1 if self.calibration.is_none()
+                    && self.editor.is_none()
+                    && self.player_form.is_none()
                     && self.quit_confirmation.is_none()
                     && self.ocr_setup.is_none() =>
                 {
@@ -3494,3 +3809,7 @@ mod tests {
 #[cfg(all(test, not(windows)))]
 #[path = "community_desktop_tests.rs"]
 mod community_desktop_tests;
+
+#[cfg(all(test, not(windows)))]
+#[path = "ux_regression_tests.rs"]
+mod ux_regression_tests;
