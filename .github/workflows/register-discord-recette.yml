@@ -1,0 +1,51 @@
+name: Enregistrer les commandes Discord (recette)
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_replace:
+        description: Remplacer les commandes de cette application dans la guilde de recette
+        type: boolean
+        required: true
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: discord-recette-registration
+  cancel-in-progress: false
+jobs:
+  register:
+    if: github.ref == 'refs/heads/main' && github.repository == 'Virlez/swtor-rp-companion'
+    runs-on: ubuntu-latest
+    environment: discord-recette
+    timeout-minutes: 20
+    steps:
+      - name: Checkout the exact revision deployed in recette
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: 7e3e8bdfce7618472d79c7b3d28815fbc44c5e8f
+          persist-credentials: false
+      - name: Build the registration tool (without secrets)
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal
+          cargo +1.98.0 build --locked --no-default-features --features server --bin nexus-register-discord
+      - name: Dry run (no Discord request)
+        if: ${{ !inputs.confirm_replace }}
+        run: echo 'Compilation OK. No command was registered.'
+      - name: Replace commands in the configured test guild only
+        if: ${{ inputs.confirm_replace }}
+        env:
+          DISCORD_APPLICATION_ID: ${{ secrets.DISCORD_APPLICATION_ID }}
+          DISCORD_GUILD_ID: ${{ secrets.DISCORD_GUILD_ID }}
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+        shell: bash
+        run: |
+          : "${DISCORD_APPLICATION_ID:?Missing environment secret DISCORD_APPLICATION_ID}"
+          : "${DISCORD_GUILD_ID:?Missing environment secret DISCORD_GUILD_ID}"
+          : "${DISCORD_BOT_TOKEN:?Missing environment secret DISCORD_BOT_TOKEN}"
+          # Fail closed if secrets accidentally point at a different application or guild.
+          target_hash=$(printf '%s/%s' "$DISCORD_APPLICATION_ID" "$DISCORD_GUILD_ID" | sha256sum)
+          if [[ "${target_hash%% *}" != '64fc44e3a78709f1c25ba01dd190bda733b4c7a625879f851640688eb04143e1' ]]; then
+            echo 'Unexpected Discord recette application or guild.' >&2
+            exit 1
+          fi
+          ./target/debug/nexus-register-discord "$DISCORD_GUILD_ID"
