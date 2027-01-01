@@ -666,6 +666,15 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(s)
     }
+    #[cfg(feature = "server")]
+    pub(crate) fn scene_for_guest(&self, sid: &str) -> Result<Scene> {
+        let owner: String = self
+            .db()?
+            .query_row("SELECT owner FROM scenes WHERE id=?1", [sid], |r| r.get(0))
+            .optional()?
+            .context(UserMessage("Scène introuvable"))?;
+        self.scene(&owner, sid)
+    }
     pub fn create_scene(&self, uid: &str, s: &Scene) -> Result<String> {
         self.user(uid)?;
         ensure!(
@@ -688,6 +697,11 @@ impl Store {
             params![sid, uid, s.title, s.private, s.place_id, s.description],
         )?;
         Ok(sid)
+    }
+    #[cfg(feature = "server")]
+    pub(crate) fn rollback_new_scene(&self, uid: &str, sid: &str) -> Result<()> {
+        self.db()?.execute("DELETE FROM scenes WHERE id=?1 AND owner=?2 AND NOT EXISTS(SELECT 1 FROM invitations WHERE sid=?1) AND NOT EXISTS(SELECT 1 FROM presence WHERE sid=?1)",params![sid,uid])?;
+        Ok(())
     }
     pub fn invite(&self, uid: &str, sid: &str, guest: &str) -> Result<()> {
         let s = self.scene(uid, sid)?;

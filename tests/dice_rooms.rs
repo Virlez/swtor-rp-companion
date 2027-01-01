@@ -337,3 +337,181 @@ async fn room_limits_and_storage_errors_are_not_invalid_sessions() {
         401
     );
 }
+
+#[tokio::test]
+async fn generic_room_event_feed_keeps_legacy_rolls_and_scoped_authorization() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(
+        AppState::open(
+            dir.path(),
+            config(
+                Some(r#"[{"id":"11","name":"A","roles":[]}]"#.into()),
+                None,
+                None,
+            )
+            .unwrap(),
+            "42".repeat(32),
+            &dir.path().join("legacy.sqlite"),
+            None,
+        )
+        .unwrap(),
+    );
+    let app = router(state.clone());
+    let (status, host) = call(
+        &app,
+        "POST",
+        "/rooms",
+        "",
+        json!({"name":"Room generique","nickname":"QA"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let id = host["room"]["id"].as_str().unwrap();
+    let token = host["token"].as_str().unwrap();
+    let path = format!("/rooms/{id}/events");
+    assert_eq!(call(&app, "GET", &path, "", Value::Null).await.0, 401);
+    let command = json!({"type":"dice.roll","payload":{"formula":"2d1+3","request_id":"26b4d57d-1cd8-4fc7-a7c3-06d18bc6a55f"}});
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &path,
+            token,
+            json!({"type":"chat.message","payload":{"text":"x"}})
+        )
+        .await
+        .0,
+        422
+    );
+    let (status, page) = call(&app, "POST", &path, token, command.clone()).await;
+    assert_eq!(status, 200);
+    assert_eq!(page["events"][0]["type"], "dice.roll");
+    assert_eq!(
+        page["events"][0]["payload"]["executions"][0]["result"]["total"],
+        5
+    );
+    assert_eq!(page["events"][0]["member_id"], host["member_id"]);
+    let cursor = page["events"][0]["id"].as_i64().unwrap();
+    assert_eq!(page["next_after"], cursor);
+    let legacy = format!("/dice/rooms/{id}/roll");
+    let (status, r) = call(&app, "POST", &legacy, token, command["payload"].clone()).await;
+    assert_eq!(status, 200);
+    assert_eq!(r["rolls"].as_array().unwrap().len(), 1);
+    assert_eq!(r["rolls"][0]["batch"], page["events"][0]["payload"]);
+    let (status, p) = call(
+        &app,
+        "GET",
+        &format!("{path}?after={cursor}"),
+        token,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(p["events"].as_array().unwrap().is_empty());
+    assert_eq!(p["next_after"], cursor);
+    let (_, other) = call(
+        &app,
+        "POST",
+        "/rooms",
+        "",
+        json!({"name":"Autre","nickname":"QA"}),
+    )
+    .await;
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            &path,
+            other["token"].as_str().unwrap(),
+            Value::Null
+        )
+        .await
+        .0,
+        401
+    );
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/rooms/{id}/close"),
+            token,
+            Value::Null
+        )
+        .await
+        .0,
+        204
+    );
+    assert_eq!(call(&app, "GET", &path, token, Value::Null).await.0, 401);
+}
+
+#[tokio::test]
+async fn legacy_room_rows_survive_event_kind_migration_and_cursor_pages_are_lossless() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        AppState::open(
+            dir.path(),
+            config(
+                Some(r#"[{"id":"11","name":"A","roles":[]}]"#.into()),
+                None,
+                None,
+            )
+            .unwrap(),
+            "42".repeat(32),
+            &dir.path().join("legacy.sqlite"),
+            None,
+        )
+        .unwrap()
+    };
+    let app = router(Arc::new(open()));
+    let (_, host) = call(
+        &app,
+        "POST",
+        "/dice/rooms",
+        "",
+        json!({"name":"Ancienne room","nickname":"QA"}),
+    )
+    .await;
+    let rid = host["room"]["id"].as_str().unwrap();
+    let token = host["token"].as_str().unwrap();
+    let (_, roll) = call(
+        &app,
+        "POST",
+        &format!("/dice/rooms/{rid}/roll"),
+        token,
+        json!({"formula":"1d1+2","request_id":"26b4d57d-1cd8-4fc7-a7c3-06d18bc6a55f"}),
+    )
+    .await;
+    let expected = roll["rolls"][0]["batch"].clone();
+    drop(app);
+    let mut db = rusqlite::Connection::open(dir.path().join("dice-rooms.sqlite")).unwrap();
+    db.execute("ALTER TABLE room_rolls DROP COLUMN kind", [])
+        .unwrap();
+    let tx = db.transaction().unwrap();
+    for _ in 0..34 {
+        tx.execute("INSERT INTO room_rolls(rid,member_id,nickname,request_id,at,batch) VALUES(?1,?2,'QA',?3,1,?4)",rusqlite::params![rid,host["member_id"].as_str().unwrap(),uuid::Uuid::new_v4().to_string(),expected.to_string()]).unwrap();
+    }
+    tx.commit().unwrap();
+    drop(db);
+    let app = router(Arc::new(open()));
+    let path = format!("/rooms/{rid}/events");
+    let (status, p) = call(&app, "GET", &format!("{path}?after=0"), token, Value::Null).await;
+    assert_eq!(status, 200);
+    assert_eq!(p["events"].as_array().unwrap().len(), 30);
+    assert_eq!(p["has_more"], true);
+    assert_eq!(p["events"][0]["payload"], expected);
+    let cursor = p["next_after"].as_i64().unwrap();
+    let (_, second) = call(
+        &app,
+        "GET",
+        &format!("{path}?after={cursor}"),
+        token,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(second["events"].as_array().unwrap().len(), 5);
+    assert_eq!(second["has_more"], false);
+    assert!(second["events"][0]["id"].as_i64().unwrap() > cursor);
+    let (_, latest) = call(&app, "GET", &path, token, Value::Null).await;
+    assert_eq!(latest["next_after"], second["next_after"]);
+    assert_eq!(latest["events"].as_array().unwrap().len(), 30);
+}

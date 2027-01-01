@@ -141,6 +141,29 @@ impl DicePanel {
         }
     }
 
+    pub(crate) fn active_room_id(&self) -> Option<&str> {
+        self.room.active_id()
+    }
+    pub(crate) fn show_room(&mut self) {
+        self.side_tab = SideTab::Rooms;
+        self.compact_sidebar = true;
+    }
+    pub(crate) fn room_available(&self) -> bool {
+        self.room.available_for_join()
+    }
+    pub(crate) fn room_host_link(&self) -> Option<(String, String, String)> {
+        self.room.host_link()
+    }
+    pub(crate) fn adopt_scene_room(
+        &mut self,
+        access: crate::rooms::RoomAccess,
+        origin: String,
+    ) -> anyhow::Result<()> {
+        self.room.adopt_scene_room(access, origin)?;
+        self.side_tab = SideTab::Rooms;
+        self.compact_sidebar = true;
+        Ok(())
+    }
     pub(crate) fn room_tick(&mut self, ctx: &egui::Context) {
         self.room.tick(ctx);
     }

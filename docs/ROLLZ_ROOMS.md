@@ -23,3 +23,7 @@ Le plafond global de vérifications est calculé sur 40 opérations par minute e
 
 ## Protection des données
 Les favoris, détails privés et historique privé restent sur la machine. Ils sont liés à l'observateur exact (profil Discord+origine+guilde+personnage ou personnage local). Aucun favori ni carnet privé n'est envoyé lors d'un jet partagé : seules la formule, le mode et un identifiant de requête sont transmis. Les noms déclarés et les jets partagés sont visibles des participants de la room, uniquement pendant sa durée de vie. Un utilisateur peut choisir la formule en privé ou dans la room ; aucun résultat privé n’est publié automatiquement. Les deux modes d'accès au serveur restent séparés.
+
+## Rooms associées aux scènes et événements
+
+Voir [Scènes RP, rooms et invités extérieurs](SCENES_ROOMS.md) pour les invitations de scène et le nouveau flux extensible d’événements.

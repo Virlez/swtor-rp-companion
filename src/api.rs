@@ -1,4 +1,11 @@
-use crate::{model::*, store::Store};
+use crate::{
+    model::*,
+    rooms::{
+        RoomAccess, RoomStore, SceneAccessInfo, SceneGuest, SceneGuestAccess, SceneGuestPlace,
+        SceneGuestView, SceneInviteCode,
+    },
+    store::Store,
+};
 use axum::{
     extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State},
     http::{request::Parts, StatusCode},
@@ -19,6 +26,9 @@ pub(crate) fn public_error(error: &anyhow::Error) -> (StatusCode, String) {
     }
     if let Some(limit) = error.downcast_ref::<crate::community::RateLimited>() {
         return (StatusCode::TOO_MANY_REQUESTS, limit.to_string());
+    }
+    if let Some(invalid) = error.downcast_ref::<crate::rooms::InvalidSceneGuest>() {
+        return (StatusCode::UNAUTHORIZED, invalid.to_string());
     }
     if let Some(invalid) = error.downcast_ref::<crate::rooms::InvalidSession>() {
         return (StatusCode::UNAUTHORIZED, invalid.to_string());
@@ -131,6 +141,24 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/scenes/{id}", get(scene))
         .route("/scenes/{id}/invite", post(invite))
         .route("/scenes/{id}/join", post(join))
+        .route("/scenes/with-room", post(create_scene_with_room))
+        .route(
+            "/scenes/{id}/room",
+            get(scene_room)
+                .put(attach_scene_room)
+                .delete(unlink_scene_room),
+        )
+        .route("/scenes/{id}/room/join", post(join_scene_room))
+        .route(
+            "/scenes/{id}/invite-code",
+            post(issue_scene_code).delete(revoke_scene_code),
+        )
+        .route("/scene-invitations/join", post(join_guest_scene))
+        .route(
+            "/scene-guests/{id}",
+            get(guest_scene).delete(leave_guest_scene),
+        )
+        .route("/scene-guests/{id}/room", post(join_guest_room))
         .route("/presence/leave", post(leave))
         .route("/discord/interactions", post(crate::discord::endpoint));
     if state.demo {
@@ -278,4 +306,223 @@ async fn join(s: Session, Path(id): Path<String>, Json(p): Json<Presence>) -> Re
 async fn leave(s: Session, Json(p): Json<Presence>) -> Result<StatusCode> {
     s.store.leave(&s.uid, &p.character_id)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn room_service(state: &AppState) -> Result<&RoomStore> {
+    state
+        .rooms
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("Rooms indisponibles").into())
+}
+fn organizer(s: &Session, id: &str) -> Result<()> {
+    let scene = s.store.scene(&s.uid, id)?;
+    if scene.owner != s.uid {
+        return Err(anyhow::anyhow!(UserMessage("Réservé à l’organisateur.")).into());
+    }
+    Ok(())
+}
+fn scene_info(rooms: &RoomStore, guild: &str, id: &str) -> Result<SceneAccessInfo> {
+    Ok(SceneAccessInfo {
+        room: rooms.scene_link(guild, id)?,
+        guests: rooms.scene_guest_names(guild, id)?,
+    })
+}
+async fn scene_room(
+    s: Session,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<SceneAccessInfo>> {
+    s.store.scene(&s.uid, &id)?;
+    Ok(Json(scene_info(room_service(&state)?, &s.guild, &id)?))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SceneRoomLink {
+    room_id: String,
+    room_token: String,
+}
+async fn attach_scene_room(
+    s: Session,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(link): Json<SceneRoomLink>,
+) -> Result<Json<SceneAccessInfo>> {
+    organizer(&s, &id)?;
+    let rooms = room_service(&state)?;
+    rooms.attach_scene(&s.guild, &id, &link.room_id, &link.room_token)?;
+    Ok(Json(scene_info(rooms, &s.guild, &id)?))
+}
+async fn unlink_scene_room(
+    s: Session,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<SceneAccessInfo>> {
+    organizer(&s, &id)?;
+    let rooms = room_service(&state)?;
+    rooms.unlink_scene(&s.guild, &id)?;
+    Ok(Json(scene_info(rooms, &s.guild, &id)?))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoomNickname {
+    nickname: String,
+}
+async fn join_scene_room(
+    s: Session,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(n): Json<RoomNickname>,
+) -> Result<Json<RoomAccess>> {
+    s.store.scene(&s.uid, &id)?;
+    Ok(Json(room_service(&state)?.join_linked_scene(
+        &s.guild,
+        &id,
+        &n.nickname,
+    )?))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SceneWithRoom {
+    scene: Scene,
+    nickname: String,
+}
+async fn create_scene_with_room(
+    s: Session,
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<SceneWithRoom>,
+) -> Result<Json<Value>> {
+    let rooms = room_service(&state)?;
+    let name = input
+        .scene
+        .title
+        .trim()
+        .chars()
+        .take(80)
+        .collect::<String>();
+    let access = rooms.create(&name, &input.nickname)?;
+    let sid = match s.store.create_scene(&s.uid, &input.scene) {
+        Ok(id) => id,
+        Err(e) => {
+            if let Ok(host) = rooms.authenticate(&access.room.id, &access.token) {
+                let _ = rooms.close(&access.room.id, &host);
+            }
+            return Err(e.into());
+        }
+    };
+    if let Err(e) = rooms.attach_scene(&s.guild, &sid, &access.room.id, &access.token) {
+        if let Ok(host) = rooms.authenticate(&access.room.id, &access.token) {
+            let _ = rooms.close(&access.room.id, &host);
+        }
+        s.store.rollback_new_scene(&s.uid, &sid)?;
+        return Err(e.into());
+    }
+    Ok(Json(json!({"id":sid,"room":access})))
+}
+
+async fn issue_scene_code(
+    s: Session,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<SceneInviteCode>> {
+    organizer(&s, &id)?;
+    Ok(Json(
+        room_service(&state)?.create_scene_code(&s.guild, &id)?,
+    ))
+}
+async fn revoke_scene_code(
+    s: Session,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    organizer(&s, &id)?;
+    room_service(&state)?.revoke_scene_code(&s.guild, &id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+fn guest_token(headers: &axum::http::HeaderMap) -> Result<&str> {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(|| anyhow::anyhow!(crate::rooms::InvalidSceneGuest).into())
+}
+fn guest_view(state: &AppState, guest: &SceneGuest) -> Result<SceneGuestView> {
+    let community = state
+        .communities
+        .get(&guest.guild)
+        .ok_or_else(|| anyhow::anyhow!(crate::rooms::InvalidSceneGuest))?;
+    let scene = community.store.scene_for_guest(&guest.sid)?;
+    let place = if let Some(pid) = &scene.place_id {
+        let p = community.store.place(&scene.owner, pid)?;
+        Some(SceneGuestPlace {
+            name: p.name,
+            description: p.description,
+            menu: p.menu,
+        })
+    } else {
+        None
+    };
+    let info = scene_info(room_service(state)?, &guest.guild, &guest.sid)?;
+    Ok(SceneGuestView {
+        title: scene.title,
+        description: scene.description,
+        place,
+        participants: scene.participants.iter().map(|p| p.name.clone()).collect(),
+        guests: info.guests,
+        room: info.room,
+    })
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SceneGuestJoin {
+    code: String,
+    nickname: String,
+}
+async fn join_guest_scene(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<SceneGuestJoin>,
+) -> Result<Json<SceneGuestAccess>> {
+    let rooms = room_service(&state)?;
+    let (guest, token) = rooms.join_scene_guest(&input.code, &input.nickname)?;
+    let scene = match guest_view(&state, &guest) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = rooms.leave_scene_guest(&guest.id);
+            return Err(e);
+        }
+    };
+    Ok(Json(SceneGuestAccess {
+        id: guest.id,
+        token,
+        expires: guest.expires,
+        scene,
+    }))
+}
+async fn guest_scene(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<SceneGuestView>> {
+    let guest = room_service(&state)?.authenticate_scene_guest(&id, guest_token(&headers)?)?;
+    Ok(Json(guest_view(&state, &guest)?))
+}
+async fn leave_guest_scene(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<StatusCode> {
+    let rooms = room_service(&state)?;
+    let guest = rooms.authenticate_scene_guest(&id, guest_token(&headers)?)?;
+    rooms.leave_scene_guest(&guest.id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn join_guest_room(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<RoomAccess>> {
+    let rooms = room_service(&state)?;
+    let secret = guest_token(&headers)?;
+    let guest = rooms.authenticate_scene_guest(&id, secret)?;
+    guest_view(&state, &guest)?;
+    Ok(Json(rooms.join_linked_scene_guest(&guest, secret)?))
 }

@@ -374,6 +374,35 @@ impl RoomPanel {
         }
     }
 
+    pub(crate) fn active_id(&self) -> Option<&str> {
+        self.access.as_ref().map(|a| a.room.id.as_str())
+    }
+    pub(crate) fn available_for_join(&self) -> bool {
+        self.access.is_none() && !self.pending
+    }
+    pub(crate) fn host_link(&self) -> Option<(String, String, String)> {
+        let session = self.access.as_ref()?;
+        session.room.is_host.then(|| {
+            (
+                self.connected_origin.clone(),
+                session.room.id.clone(),
+                session.token.clone(),
+            )
+        })
+    }
+    pub(crate) fn adopt_scene_room(
+        &mut self,
+        access: RoomAccess,
+        origin: String,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.available_for_join(),
+            "Quitte la room en cours avant d’en rejoindre une autre."
+        );
+        self.set_access(access, origin);
+        self.next_poll = Instant::now();
+        Ok(())
+    }
     pub(crate) fn joined(&self) -> bool {
         self.access.is_some()
     }
@@ -510,16 +539,24 @@ impl RoomPanel {
         let id = access.room.id.clone();
         let host = access.room.is_host;
         ui.label(RichText::new(&access.room.name).color(theme::GOLD).strong());
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!("Code : {}", access.code));
-            if ui.button("Copier le code").clicked() {
-                ui.ctx().copy_text(access.code.clone());
-            }
-            if ui.button("Copier l’invitation").clicked() {
-                ui.ctx()
-                    .copy_text(format!("{} {}", self.connected_origin, access.code));
-            }
-        });
+        if access.code.is_empty() {
+            ui.label(
+                RichText::new("Accès par invitation de scène · code réservé à l’hôte")
+                    .size(12.)
+                    .color(theme::MUTED),
+            );
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Code : {}", access.code));
+                if ui.button("Copier le code").clicked() {
+                    ui.ctx().copy_text(access.code.clone());
+                }
+                if ui.button("Copier l’invitation").clicked() {
+                    ui.ctx()
+                        .copy_text(format!("{} {}", self.connected_origin, access.code));
+                }
+            });
+        }
         ui.weak(format!(
             "{} participant(s) · noms déclaratifs · source crypto serveur",
             access.room.members.len()

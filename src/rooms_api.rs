@@ -1,6 +1,6 @@
 use crate::{
     community::AppState,
-    rooms::{RoomAccess, RoomSnapshot, RoomStore, SharedRoll},
+    rooms::{RoomAccess, RoomCommand, RoomEventsPage, RoomSnapshot, RoomStore, SharedRoll},
 };
 use axum::{
     extract::{Path, Query, State},
@@ -35,6 +35,12 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route("/dice/rooms/{id}/roll", post(roll))
         .route("/dice/rooms/{id}/leave", post(leave))
         .route("/dice/rooms/{id}/close", post(close))
+        .route("/rooms", post(create))
+        .route("/rooms/join", post(join))
+        .route("/rooms/{id}", get(snapshot))
+        .route("/rooms/{id}/leave", post(leave))
+        .route("/rooms/{id}/close", post(close))
+        .route("/rooms/{id}/events", get(events).post(event_command))
 }
 
 #[derive(Deserialize)]
@@ -109,4 +115,32 @@ async fn close(
     let member = store.authenticate(&id, token(&headers)?)?;
     store.close(&id, &member)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn events(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(after): Query<After>,
+) -> Result<Json<RoomEventsPage>> {
+    let store = service(&state)?;
+    let member = store.authenticate(&id, token(&headers)?)?;
+    store.limit_snapshot(&member)?;
+    Ok(Json(store.events(&id, &member, after.after)?))
+}
+async fn event_command(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(command): Json<RoomCommand>,
+) -> Result<Json<RoomEventsPage>> {
+    let store = service(&state)?;
+    let secret = token(&headers)?;
+    let member = store.authenticate(&id, secret)?;
+    match command {
+        RoomCommand::DiceRoll(roll) => {
+            store.roll(&id, secret, &member, roll).await?;
+        }
+    }
+    Ok(Json(store.events(&id, &member, None)?))
 }

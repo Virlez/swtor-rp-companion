@@ -1,4 +1,11 @@
-use crate::{event_notes::EventNotes, model::*, notebook::Notebook, store::Store, theme, updates};
+use crate::{
+    event_notes::EventNotes,
+    model::*,
+    notebook::Notebook,
+    rooms::{RoomAccess, SceneAccessInfo, SceneGuestAccess, SceneGuestView, SceneInviteCode},
+    store::Store,
+    theme, updates,
+};
 use anyhow::{ensure, Context, Result};
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
@@ -177,8 +184,9 @@ impl Client {
         }
         ensure!(self.online, "Fonction communautaire · Soon");
         let origin = origin(&self.url)?;
+        let guest_path = path == "/scene-invitations/join" || path.starts_with("/scene-guests/");
         ensure!(
-            !self.token.is_empty() || path == "/auth/redeem",
+            !self.token.is_empty() || path == "/auth/redeem" || path == "/scene-invitations/join",
             "Utilise /lier pour te connecter"
         );
         let client = reqwest::blocking::Client::builder()
@@ -197,6 +205,9 @@ impl Client {
             .context("Service inaccessible ; le carnet local reste disponible")?;
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
+            if guest_path {
+                anyhow::bail!("Invitation ou session de scène invalide ou expirée.")
+            }
             anyhow::bail!(EXPIRED)
         }
         let body = response.text()?;
@@ -227,6 +238,14 @@ enum Job {
     Refresh,
     Mutation,
     Scene,
+    SceneInfo(String),
+    SceneCode(String),
+    SceneCodeRevoked(String),
+    SceneRoomEnter(String),
+    SceneCreatedRoom(String),
+    GuestEnter(String),
+    GuestRefresh,
+    GuestLeave,
     Place,
     Page(Listing, u32),
     Logout,
@@ -259,6 +278,15 @@ impl OcrSubject {
 struct PlayerForm {
     name: String,
     server: String,
+}
+struct GuestForm {
+    url: String,
+    code: String,
+    nickname: String,
+}
+struct GuestSession {
+    origin: String,
+    access: SceneGuestAccess,
 }
 #[derive(Clone)]
 enum Editor {
@@ -511,6 +539,14 @@ pub struct App {
     scenes: Vec<Scene>,
     places: Vec<Place>,
     scene: Option<Scene>,
+    scene_info: Option<SceneAccessInfo>,
+    scene_code: Option<SceneInviteCode>,
+    scene_create_room: bool,
+    guest_form: Option<GuestForm>,
+    guest_session: Option<GuestSession>,
+    guest_error: Option<String>,
+    room_transition: bool,
+    scene_share_confirm: Option<(String, bool)>,
     scene_page: u32,
     place_page: u32,
     place: Option<Place>,
@@ -665,6 +701,14 @@ impl App {
             scenes: vec![],
             places: vec![],
             scene: None,
+            scene_info: None,
+            scene_code: None,
+            scene_create_room: false,
+            guest_form: None,
+            guest_session: None,
+            guest_error: None,
+            room_transition: false,
+            scene_share_confirm: None,
             scene_page: 0,
             place_page: 0,
             place: None,
@@ -783,6 +827,7 @@ impl App {
             return;
         }
         self.busy = true;
+        self.room_transition = matches!(job, Job::SceneRoomEnter(_) | Job::SceneCreatedRoom(_));
         self.status = "Opération en cours…".into();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -865,6 +910,7 @@ impl App {
         // Les anciens producteurs ne peuvent plus alimenter cette session.
         (self.tx, self.rx) = mpsc::channel();
         self.busy = false;
+        self.room_transition = false;
         if self.hidden && revoke_device {
             self.hidden = false;
             self.window.reveal(ctx);
@@ -889,6 +935,9 @@ impl App {
         self.page = 0;
         self.scene = None;
         self.scene_page = 0;
+        self.scene_info = None;
+        self.scene_code = None;
+        self.scene_share_confirm = None;
         self.place_page = 0;
         self.place = None;
         self.scene_place = None;
@@ -1106,6 +1155,7 @@ impl App {
         }
         while let Ok((job, result)) = self.rx.try_recv() {
             self.busy = false;
+            self.room_transition = false;
             if matches!(job, Job::Ocr(_)) {
                 self.hidden = false;
                 // Synchronize egui's visibility after the native wakeup, before resizing.
@@ -1114,7 +1164,13 @@ impl App {
             if matches!(job, Job::Ocr(OcrSubject::Target)) {
                 self.expand_window(ctx);
             }
-            let editing_mutation = matches!(job, Job::Mutation) && self.editor.is_some();
+            let editing_mutation =
+                matches!(job, Job::Mutation | Job::SceneCreatedRoom(_)) && self.editor.is_some();
+            let guest_enter = matches!(job, Job::GuestEnter(_));
+            let guest_operation = matches!(
+                job,
+                Job::GuestRefresh | Job::GuestLeave | Job::SceneRoomEnter(_)
+            );
             let result = result.and_then(|v| self.received(ctx, job, v).map_err(|e| e.to_string()));
             if let Err(e) = result {
                 if e == crate::oauth_client::REAUTH {
@@ -1129,6 +1185,12 @@ impl App {
                 }
                 if editing_mutation && self.editor.is_some() {
                     self.editor_error = Some(e.clone());
+                }
+                if guest_enter && self.guest_form.is_some() {
+                    self.guest_error = Some(e.clone());
+                }
+                if guest_operation && e.contains("session de scène invalide") {
+                    self.guest_session = None;
                 }
                 self.status = e;
             }
@@ -1212,10 +1274,73 @@ impl App {
                 self.refresh(ctx);
             }
             Job::Scene => {
-                let (scene, place): (Scene, Option<Place>) = serde_json::from_value(v)?;
+                let (scene, place, info): (Scene, Option<Place>, Option<SceneAccessInfo>) =
+                    serde_json::from_value(v)?;
                 self.scene = Some(scene);
                 self.scene_place = place;
+                self.scene_info = info;
+                self.scene_code = None;
+                self.scene_share_confirm = None;
                 self.status = "Scène actualisée.".into();
+            }
+            Job::SceneInfo(id) => {
+                if self.scene.as_ref().is_some_and(|s| s.id == id) {
+                    self.scene_info = Some(serde_json::from_value(v)?);
+                    self.status = "Association de scène actualisée.".into();
+                }
+            }
+            Job::SceneCode(id) => {
+                if self.scene.as_ref().is_some_and(|s| s.id == id) {
+                    self.scene_code = Some(serde_json::from_value(v)?);
+                    self.status = "Code de scène créé · valable 4 h.".into();
+                    if let Some(info) = &mut self.scene_info {
+                        info.guests.clear();
+                    }
+                }
+            }
+            Job::SceneCodeRevoked(id) => {
+                if self.scene.as_ref().is_some_and(|s| s.id == id) {
+                    self.scene_code = None;
+                    self.status = "Accès invités révoqués.".into();
+                    if let Some(info) = &mut self.scene_info {
+                        info.guests.clear();
+                    }
+                }
+            }
+            Job::SceneRoomEnter(url) => {
+                let access: RoomAccess = serde_json::from_value(v)?;
+                self.dice.adopt_scene_room(access, url)?;
+                self.tab = DICE_TAB;
+                self.status = "Room de scène rejointe.".into();
+            }
+            Job::SceneCreatedRoom(url) => {
+                let access: RoomAccess = serde_json::from_value(v["room"].clone())?;
+                self.dice.adopt_scene_room(access, url)?;
+                self.editor = None;
+                self.editor_error = None;
+                self.scene_create_room = false;
+                self.refresh(ctx);
+                self.status = "Scène et room créées.".into();
+            }
+            Job::GuestEnter(url) => {
+                self.guest_session = Some(GuestSession {
+                    origin: url,
+                    access: serde_json::from_value(v)?,
+                });
+                self.guest_form = None;
+                self.guest_error = None;
+                self.tab = 1;
+                self.status = "Scène rejointe en invité.".into();
+            }
+            Job::GuestRefresh => {
+                if let Some(guest) = &mut self.guest_session {
+                    guest.access.scene = serde_json::from_value::<SceneGuestView>(v)?;
+                    self.status = "Scène invitée actualisée.".into();
+                }
+            }
+            Job::GuestLeave => {
+                self.guest_session = None;
+                self.status = "Scène quittée.".into();
             }
             Job::Logout => self.status = "Déconnexion confirmée par le serveur.".into(),
             Job::Place => {
@@ -1941,19 +2066,395 @@ impl App {
             });
         }
     }
+    fn enter_guest_form(&mut self) {
+        if self.guest_form.is_none() {
+            let url = if !self.client.url.is_empty() {
+                self.client.url.clone()
+            } else if !self.service_url.is_empty() {
+                self.service_url.clone()
+            } else {
+                shared_origin()
+            };
+            self.guest_error = None;
+            self.guest_form = Some(GuestForm {
+                url,
+                code: String::new(),
+                nickname: self
+                    .active_character()
+                    .map(|c| c.name.clone())
+                    .unwrap_or_default(),
+            });
+        }
+    }
+
+    fn guest_form_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut form) = self.guest_form.take() else {
+            return;
+        };
+        let mut submit = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::new("scene-guest")).show(ctx, |ui| {
+            ui.set_width((ctx.screen_rect().width() - 80.).clamp(280., 440.));
+            ui.heading("Rejoindre une scène par code");
+            ui.label(
+                RichText::new(
+                    "Accès invité à cette scène uniquement, aucun compte Discord nécessaire.",
+                )
+                .color(theme::MUTED),
+            );
+            ui.label("Adresse du service");
+            ui.add(
+                egui::TextEdit::singleline(&mut form.url)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("https://nexus.example"),
+            );
+            ui.label("Code de scène ou invitation");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut form.code)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("SCN-…")
+                        .char_limit(300),
+                )
+                .changed()
+            {
+                let parts = form.code.split_whitespace().collect::<Vec<_>>();
+                if parts.len() == 2 && parts[1].to_ascii_uppercase().starts_with("SCN-") {
+                    if let Ok(url) = origin(parts[0]) {
+                        form.url = url;
+                        form.code = parts[1].to_string();
+                    }
+                }
+            }
+            ui.label("Nom du personnage ou pseudo");
+            ui.add(
+                egui::TextEdit::singleline(&mut form.nickname)
+                    .desired_width(f32::INFINITY)
+                    .char_limit(80),
+            );
+            if let Some(error) = &self.guest_error {
+                ui.colored_label(Color32::LIGHT_RED, error);
+            }
+            ui.horizontal(|ui| {
+                submit = ui
+                    .add_enabled(
+                        !self.busy
+                            && origin(&form.url).is_ok()
+                            && !form.code.trim().is_empty()
+                            && !form.nickname.trim().is_empty(),
+                        egui::Button::new("Rejoindre"),
+                    )
+                    .clicked();
+                cancel = ui
+                    .add_enabled(!self.busy, egui::Button::new("Annuler"))
+                    .clicked();
+            });
+        });
+        if cancel {
+            self.guest_error = None;
+            return;
+        }
+        if submit {
+            if let Ok(url) = origin(&form.url) {
+                let c = Client {
+                    online: true,
+                    url: url.clone(),
+                    token: String::new(),
+                    demo: None,
+                };
+                let body = json!({"code":form.code.trim(),"nickname":form.nickname.trim()});
+                self.guest_error = None;
+                self.work(ctx, Job::GuestEnter(url), move || {
+                    c.call("POST", "/scene-invitations/join", body)
+                });
+            }
+        }
+        self.guest_form = Some(form);
+    }
+
+    fn guest_scene_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(guest) = &self.guest_session else {
+            return;
+        };
+        let view = guest.access.scene.clone();
+        let id = guest.access.id.clone();
+        let url = guest.origin.clone();
+        let c = Client {
+            online: true,
+            url: url.clone(),
+            token: guest.access.token.clone(),
+            demo: None,
+        };
+        let path = format!("/scene-guests/{id}");
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Scène · invité");
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("Actualiser"))
+                .clicked()
+            {
+                let c = c.clone();
+                let path = path.clone();
+                self.work(ctx, Job::GuestRefresh, move || {
+                    c.call("GET", &path, Value::Null)
+                });
+            }
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("Quitter la scène"))
+                .on_hover_text("La room est indépendante ; tu peux la quitter dans Rollz.")
+                .clicked()
+            {
+                let c = c.clone();
+                let path = path.clone();
+                self.work(ctx, Job::GuestLeave, move || {
+                    c.call("DELETE", &path, Value::Null)
+                });
+            }
+        });
+        theme::card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.heading(&view.title);
+            ui.label(&view.description);
+            if let Some(room) = &view.room {
+                ui.separator();
+                ui.label(RichText::new(format!("Room · {}", room.name)).color(theme::TEAL));
+                let already = self.dice.active_room_id() == Some(room.id.as_str());
+                if already {
+                    if ui.button("Ouvrir la room").clicked() {
+                        self.dice.show_room();
+                        self.tab = DICE_TAB;
+                    }
+                } else if ui
+                    .add_enabled(
+                        !self.busy && self.dice.room_available(),
+                        egui::Button::new("Rejoindre la room"),
+                    )
+                    .on_disabled_hover_text("Quitte d’abord la room actuelle.")
+                    .clicked()
+                {
+                    let c = c.clone();
+                    let path = format!("{path}/room");
+                    self.work(ctx, Job::SceneRoomEnter(url.clone()), move || {
+                        c.call("POST", &path, Value::Null)
+                    });
+                }
+            }
+            theme::caption(ui, "PARTICIPANTS");
+            ui.label(if view.participants.is_empty() {
+                "Aucune présence déclarée".into()
+            } else {
+                view.participants.join(", ")
+            });
+            theme::caption(ui, "INVITÉS EXTÉRIEURS");
+            ui.label(view.guests.join(", "));
+            if let Some(place) = &view.place {
+                ui.separator();
+                theme::caption(ui, "LE LIEU DE LA SCÈNE");
+                ui.strong(&place.name);
+                ui.label(&place.description);
+                ui.label(&place.menu);
+            }
+        });
+    }
+
+    fn scene_sharing_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, scene: &Scene) {
+        let Some(info) = self.scene_info.clone() else {
+            if self.client.demo.is_none() {
+                ui.label(
+                    RichText::new("Partage de scène indisponible sur ce service.")
+                        .color(theme::MUTED),
+                );
+            }
+            return;
+        };
+        let owner = scene.owner == self.config.user.id;
+        let sid = scene.id.clone();
+        let path = format!("/scenes/{sid}/room");
+        let code_path = format!("/scenes/{sid}/invite-code");
+        ui.separator();
+        theme::caption(ui, "ROOM & INVITÉS EXTÉRIEURS");
+        if let Some(room) = &info.room {
+            ui.label(RichText::new(format!("Room associée · {}", room.name)).color(theme::TEAL));
+            ui.horizontal_wrapped(|ui| {
+                let already = self.dice.active_room_id() == Some(room.id.as_str());
+                if already {
+                    if ui.button("Ouvrir la room").clicked() {
+                        self.dice.show_room();
+                        self.tab = DICE_TAB;
+                    }
+                } else if ui
+                    .add_enabled(
+                        !self.busy && self.dice.room_available(),
+                        egui::Button::new("Rejoindre la room"),
+                    )
+                    .on_disabled_hover_text("Quitte d’abord la room actuelle.")
+                    .clicked()
+                {
+                    let name = self
+                        .active_character()
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| self.config.user.name.clone());
+                    let c = self.client.clone();
+                    let url = c.url.clone();
+                    let path = format!("{path}/join");
+                    self.work(ctx, Job::SceneRoomEnter(url), move || {
+                        c.call(
+                            "POST",
+                            &path,
+                            json!({"nickname":name.chars().take(80).collect::<String>()}),
+                        )
+                    });
+                }
+                if owner
+                    && ui
+                        .add_enabled(!self.busy, egui::Button::new("Dissocier"))
+                        .clicked()
+                {
+                    let c = self.client.clone();
+                    let path = path.clone();
+                    self.work(ctx, Job::SceneInfo(sid.clone()), move || {
+                        c.call("DELETE", &path, Value::Null)
+                    });
+                }
+            });
+        } else if owner {
+            if let Some((url, room_id, token)) = self
+                .dice
+                .room_host_link()
+                .filter(|(url, _, _)| origin(&self.client.url).ok().as_ref() == Some(url))
+            {
+                let _ = url;
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Associer ma room"))
+                    .clicked()
+                {
+                    let c = self.client.clone();
+                    let path = path.clone();
+                    self.work(ctx, Job::SceneInfo(sid.clone()), move || {
+                        c.call("PUT", &path, json!({"room_id":room_id,"room_token":token}))
+                    });
+                }
+            } else {
+                ui.label(
+                    RichText::new("Crée une room sur ce service pour pouvoir l’associer.")
+                        .color(theme::MUTED),
+                );
+            }
+        }
+        if owner {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Générer un code de scène"))
+                    .on_hover_text(
+                        "Valable 4 h ; un nouveau code révoque le précédent et ses accès invités.",
+                    )
+                    .clicked()
+                {
+                    if info.guests.is_empty() && self.scene_code.is_none() {
+                        let c = self.client.clone();
+                        let path = code_path.clone();
+                        self.work(ctx, Job::SceneCode(sid.clone()), move || {
+                            c.call("POST", &path, Value::Null)
+                        });
+                    } else {
+                        self.scene_share_confirm = Some((sid.clone(), true));
+                    }
+                }
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Révoquer les accès invités"))
+                    .clicked()
+                {
+                    self.scene_share_confirm = Some((sid.clone(), false));
+                }
+            });
+            if let Some((id, renew)) = self
+                .scene_share_confirm
+                .clone()
+                .filter(|(id, _)| id == &sid)
+            {
+                ui.colored_label(theme::GOLD,"Cela invalidera le code existant et les accès de scène invités. La room restera indépendante.");
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Confirmer"))
+                        .clicked()
+                    {
+                        self.scene_share_confirm = None;
+                        let c = self.client.clone();
+                        let path = code_path.clone();
+                        self.work(
+                            ctx,
+                            if renew {
+                                Job::SceneCode(id.clone())
+                            } else {
+                                Job::SceneCodeRevoked(id.clone())
+                            },
+                            move || {
+                                c.call(if renew { "POST" } else { "DELETE" }, &path, Value::Null)
+                            },
+                        );
+                    }
+                    if ui.button("Annuler").clicked() {
+                        self.scene_share_confirm = None;
+                    }
+                });
+            }
+            if let Some(invite) = &self.scene_code {
+                if invite.expires > crate::store::now() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.monospace(&invite.code);
+                        if ui.button("Copier le code").clicked() {
+                            ctx.copy_text(invite.code.clone());
+                        }
+                        if ui.button("Copier l’invitation").clicked() {
+                            ctx.copy_text(format!("{} {}", self.client.url, invite.code));
+                        }
+                    });
+                    ui.label(
+                        RichText::new("À partager avec les personnes invitées uniquement.")
+                            .size(12.)
+                            .color(theme::MUTED),
+                    );
+                }
+            }
+        }
+        if !info.guests.is_empty() {
+            ui.label(format!("Invités extérieurs : {}", info.guests.join(", ")));
+        }
+    }
+
     fn scenes_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.guest_session.is_some() {
+            self.guest_scene_ui(ui, ctx);
+            return;
+        }
         if !self.community_connected() {
             ui.heading("Scènes RP");
-            self.connection_prompt(
-                ui,
-                "Connecte-toi pour consulter et rejoindre les scènes de la communauté.",
-            );
+            if self.alpha {
+                ui.label(
+                    RichText::new(
+                        "Tu peux rejoindre une scène à partir d’un code, sans compte Discord.",
+                    )
+                    .color(theme::MUTED),
+                );
+            } else {
+                self.connection_prompt(
+                    ui,
+                    "Connecte-toi pour consulter les scènes de la communauté.",
+                );
+            }
+            if ui
+                .button(RichText::new("Rejoindre par code").color(theme::TEAL))
+                .clicked()
+            {
+                self.enter_guest_form();
+            }
             return;
         }
         if self.scene.is_some() {
             if ui.button("‹ Retour aux scènes").clicked() {
                 self.scene = None;
                 self.scene_place = None;
+                self.scene_info = None;
+                self.scene_code = None;
                 return;
             }
             if let Some(s) = self.scene.clone() {
@@ -2023,6 +2524,7 @@ impl App {
                             self.editor = Some(Editor::Invite(s.id.clone(), String::new()));
                         }
                     });
+                    self.scene_sharing_ui(ui, ctx, &s);
                     ui.add_space(6.);
                     theme::caption(ui, "PARTICIPANTS DÉCLARÉS");
                     ui.horizontal_wrapped(|ui| {
@@ -2081,10 +2583,14 @@ impl App {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("+ Créer une scène").clicked() {
+                    self.scene_create_room = false;
                     self.editor = Some(Editor::Scene(Scene::default()));
                 }
             });
         });
+        if ui.button("Rejoindre par code").clicked() {
+            self.enter_guest_form();
+        }
         ui.add_space(8.);
         self.list_controls(ui, Listing::Scenes);
         if self.scenes.is_empty() {
@@ -2178,7 +2684,13 @@ impl App {
                         } else {
                             None
                         };
-                        Ok(json!([detail, place]))
+                        let info = if c.demo.is_none() {
+                            c.call("GET", &format!("/scenes/{}/room", scene.id), Value::Null)
+                                .ok()
+                        } else {
+                            None
+                        };
+                        Ok(json!([detail, place, info]))
                     });
                 }
             }
@@ -2388,6 +2900,14 @@ impl App {
                             egui::TextEdit::singleline(&mut s.title).desired_width(f32::INFINITY),
                         );
                         ui.checkbox(&mut s.private, "Privée · accès sur invitation");
+                        if self.client.demo.is_none() {
+                            ui.add_enabled_ui(self.dice.room_available(), |ui| {
+                                ui.checkbox(&mut self.scene_create_room, "Créer une room associée");
+                            });
+                            if !self.dice.room_available() {
+                                ui.label("Quitte ta room actuelle pour en créer une nouvelle.");
+                            }
+                        }
                         ui.label("Description");
                         ui.add(
                             egui::TextEdit::multiline(&mut s.description)
@@ -2457,7 +2977,32 @@ impl App {
                     },
                     json!(p),
                 ),
-                Editor::Scene(s) => self.mutate(ctx, "POST", "/scenes".into(), json!(s)),
+                Editor::Scene(s) => {
+                    if self.scene_create_room && self.client.demo.is_none() {
+                        if !self.dice.room_available() {
+                            self.editor_error = Some("Quitte d’abord la room actuelle.".into());
+                        } else {
+                            let nickname = self
+                                .active_character()
+                                .map(|c| c.name.clone())
+                                .unwrap_or_else(|| self.config.user.name.clone())
+                                .chars()
+                                .take(80)
+                                .collect::<String>();
+                            let client = self.client.clone();
+                            let url = client.url.clone();
+                            self.work(ctx, Job::SceneCreatedRoom(url), move || {
+                                client.call(
+                                    "POST",
+                                    "/scenes/with-room",
+                                    json!({"scene":s,"nickname":nickname}),
+                                )
+                            });
+                        }
+                    } else {
+                        self.mutate(ctx, "POST", "/scenes".into(), json!(s));
+                    }
+                }
                 Editor::Invite(sid, uid) => self.mutate(
                     ctx,
                     "POST",
@@ -3051,7 +3596,7 @@ impl App {
                 (DICE_TAB, "Dés · Rollz"),
             ] {
                 let active = self.tab == tab;
-                let available = !self.alpha || !matches!(tab, 1 | 2);
+                let available = !self.alpha || tab != 2;
                 let label = if narrow_tabs && tab == EVENT_NOTES_TAB {
                     "Notes"
                 } else {
@@ -3098,7 +3643,8 @@ impl App {
                         .max_rect(inner)
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
-                if self.editor.is_some() || self.player_form.is_some() {
+                if self.editor.is_some() || self.player_form.is_some() || self.guest_form.is_some()
+                {
                     header.disable();
                 }
                 self.titlebar(&mut header, ctx);
@@ -3124,7 +3670,11 @@ impl App {
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
                 pane.set_clip_rect(pane_rect.intersect(ui.clip_rect()));
-                if self.editor.is_some() || self.player_form.is_some() {
+                if self.room_transition && self.tab == DICE_TAB {
+                    pane.disable();
+                }
+                if self.editor.is_some() || self.player_form.is_some() || self.guest_form.is_some()
+                {
                     pane.disable();
                 }
                 match self.tab {
@@ -3594,6 +4144,20 @@ impl App {
     }
 
     fn save_before_quit(&mut self) -> bool {
+        if self.editor.is_some() {
+            self.editor_error =
+                Some("Termine ou abandonne l’édition avant de fermer Nexus.".into());
+            return false;
+        }
+        if self.player_form.is_some() {
+            self.player_error =
+                Some("Termine ou annule la sélection avant de fermer Nexus.".into());
+            return false;
+        }
+        if self.guest_form.is_some() {
+            self.guest_error = Some("Termine ou annule l’invitation avant de fermer Nexus.".into());
+            return false;
+        }
         if !self.save_note() {
             return false;
         }
@@ -3644,6 +4208,15 @@ mod render_tests;
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.updates.poll();
+        if let Some(guest) = &self.guest_session {
+            let left = guest.access.expires - crate::store::now();
+            if left <= 0 {
+                self.guest_session = None;
+                self.status = "Invitation de scène expirée.".into();
+            } else {
+                ctx.request_repaint_after(Duration::from_secs(left.min(86400) as u64));
+            }
+        }
         if self.initialize_window {
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                 egui::WindowLevel::AlwaysOnTop,
@@ -3723,6 +4296,7 @@ impl eframe::App for App {
         self.editor_ui(ctx);
         self.settings_ui(ctx);
         self.player_ui(ctx);
+        self.guest_form_ui(ctx);
         if let Some(mut name) = self.ocr_name.take() {
             let mut confirm = false;
             let mut cancel = false;
